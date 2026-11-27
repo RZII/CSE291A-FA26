@@ -1,6 +1,6 @@
 """Event log: one JSON object per line, one file per run (events.jsonl).
 
-Every event has: ts (time.time()), event, run_id, agent_id, task_id, step (null for
+Every event has: ts (Unix seconds), event, run_id, agent_id, task_id, step (null for
 task-level events). Event types and their extra fields:
 
     task_start    task_type, long_answer (tasks.response_length)
@@ -19,21 +19,26 @@ format itself is not yet aligned with 4号.
 """
 
 import json
-import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from agent.phase2_clock import timestamp
+
 
 class EventLog:
-    def __init__(self, path: Path, run_id: str):
+    def __init__(self, path: Path, run_id: str, *, phase2=False, observer=None):
         self.run_id = run_id
-        self.f = open(path, "a", encoding="utf-8")
+        self.phase2 = phase2
+        self.observer = observer
+        self.f = open(path, "x" if phase2 else "a", encoding="utf-8")
 
     def write(self, event: str, ts: float | None = None, **fields):
-        row = {"ts": ts if ts is not None else time.time(), "event": event, "run_id": self.run_id, **fields}
+        row = {"ts": ts if ts is not None else timestamp(), "event": event, "run_id": self.run_id, **fields}
         self.f.write(json.dumps(row, ensure_ascii=False) + "\n")
         self.f.flush()  # a crash leaves only complete lines; `tail -f` works
+        if self.observer is not None:
+            self.observer(row)
 
     def close(self):
         self.f.close()
@@ -46,9 +51,16 @@ class Tracer:
     log: EventLog | None
     agent_id: str
     task_id: str
+    task_type: str | None = None
+
+    @property
+    def phase2(self) -> bool:
+        return bool(self.log and self.log.phase2)
 
     def emit(self, event: str, step: int | None = None, ts: float | None = None, **fields):
         if self.log:
+            if self.phase2:
+                fields.setdefault("step_id", step)
             self.log.write(event, ts, agent_id=self.agent_id, task_id=self.task_id, step=step, **fields)
 
     def new_request(self, step: int) -> tuple[str, dict]:
@@ -60,6 +72,8 @@ class Tracer:
             "X-Request-ID": request_id,
             "X-Step-ID": str(step),
         }
+        if self.phase2 and self.task_type is not None:
+            headers["X-Task-Type"] = self.task_type
         return request_id, headers
 
 

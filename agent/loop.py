@@ -17,6 +17,7 @@ text goes back to the model as the tool message, and the loop continues.
 import asyncio
 import json
 import sys
+import time
 from dataclasses import dataclass
 
 import httpx
@@ -35,6 +36,7 @@ class AgentResult:
     messages: list[dict]
     step_results: list[ChatResult]  # one per completed LLM request
     error: str | None = None
+    failure_kind: str | None = None
 
     @property
     def steps(self) -> int:
@@ -70,6 +72,8 @@ async def run_agent(
     client: LLMClient,
     max_steps: int,
     tracer: Tracer = NO_TRACE,
+    *,
+    tokenizer_url: str | None = None,
 ) -> AgentResult:
     messages = []
     if system_prompt:
@@ -81,17 +85,43 @@ async def run_agent(
 
     for step in range(1, max_steps + 1):
         request_id, headers = tracer.new_request(step)
+        if tracer.phase2:
+            input_tokens = count_error = count_ms = None
+            if tokenizer_url is not None:
+                started = time.monotonic()
+                try:
+                    input_tokens = await client.count_input_tokens(tokenizer_url, messages, schemas)
+                except asyncio.CancelledError:
+                    tracer.emit("request_prepare_cancelled", step, request_id=request_id)
+                    raise
+                except (httpx.HTTPError, KeyError, ValueError, TypeError) as error:
+                    count_error = f"{type(error).__name__}: {error}"
+                count_ms = (time.monotonic() - started) * 1000
+            tracer.emit("request_prepared", step, request_id=request_id, input_tokens=input_tokens,
+                        output_token_limit=client.cfg.max_tokens, count_error=count_error, count_ms=count_ms)
         tracer.emit("request_sent", step, request_id=request_id)
         try:
             r = await client.chat(messages, schemas, headers=headers)
+        except asyncio.CancelledError:
+            if tracer.phase2:
+                tracer.emit("request_cancelled", step, request_id=request_id, kind="client_cancelled")
+            raise
         except (LLMError, httpx.HTTPError) as e:
             error = f"{type(e).__name__}: {e}"
+            kind = error_kind(e)
             tracer.emit("request_error", step, request_id=request_id, error=error,
-                        kind=error_kind(e), http_status=getattr(e, "status", None))
-            return AgentResult("error", None, messages, step_results, error=error)
+                        kind=kind, http_status=getattr(e, "status", None))
+            return AgentResult("error", None, messages, step_results, error=error, failure_kind=kind)
+        except Exception as error:
+            if tracer.phase2:
+                tracer.emit("request_error", step, request_id=request_id, kind="client_exception",
+                            http_status=None, error=f"{type(error).__name__}: {error}")
+            raise
         tracer.emit("first_token", step, ts=r.t_first_chunk, request_id=request_id, ts_first_delta=r.t_first_delta)
+        counters = ({name: (r.timings or {}).get(name) for name in ("cache_n", "prompt_n", "predicted_n")}
+                    if tracer.phase2 else {})
         tracer.emit("request_end", step, ts=r.t_end, request_id=request_id,
-                    finish_reason=r.finish_reason, timings=r.timings, usage=r.usage)
+                    finish_reason=r.finish_reason, timings=r.timings, usage=r.usage, **counters)
         step_results.append(r)
         messages.append(r.message)
 
@@ -106,7 +136,12 @@ async def run_agent(
         for call in calls:
             name = call["function"]["name"]
             tracer.emit("tool_start", step, tool=name, call_id=call["id"])
-            output, ok = await run_tool(tool_map, call)
+            try:
+                output, ok = await run_tool(tool_map, call)
+            except asyncio.CancelledError:
+                if tracer.phase2:
+                    tracer.emit("tool_cancelled", step, tool=name, call_id=call["id"])
+                raise
             delay = tool_map[name].extra_delay_s if name in tool_map else 0.0
             tracer.emit("tool_end", step, tool=name, call_id=call["id"], ok=ok, output_chars=len(output), delay_s=delay)
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": output})

@@ -123,20 +123,78 @@ def stop(proc: subprocess.Popen | None, sig=signal.SIGTERM, timeout_s: float = 3
         proc.wait()
 
 
-def run_one(run_dir: Path, run: dict, tasks: list[str], args) -> dict:
+def drain_backend(run_dir: Path, timeout_s: float, expected_slots: int, timestamp=time.time) -> dict:
+    from scripts.sample_memory import metric_fields
+
+    started, wall_start = time.monotonic(), timestamp()
+    stable = 0
+    scheduler = runtime_busy = deferred = processing = None
+    controller_error = False
+    model_origin = f"http://127.0.0.1:{LLAMA_PORT}"
+    with (run_dir / "drain-samples.jsonl").open("w") as out:
+        while True:
+            status = get_json(f"http://127.0.0.1:{SCHEDULER_PORT}/phase2/status") or {}
+            scheduler = status.get("unfinished_requests")
+            controller_error |= status.get("controller_error") is True
+            slots = get_json(model_origin + "/slots")
+            runtime_busy = (sum(row["is_processing"] for row in slots)
+                            if isinstance(slots, list) and len(slots) == expected_slots
+                            and all(isinstance(row, dict) and type(row.get("is_processing")) is bool for row in slots)
+                            else None)
+            metrics = metric_fields(model_origin)
+            deferred, processing = metrics["requests_deferred"], metrics["requests_processing"]
+            idle = scheduler == runtime_busy == deferred == processing == 0
+            stable = stable + 1 if idle else 0
+            sample = {"ts": timestamp(), "scheduler_unfinished": scheduler, "runtime_busy_slots": runtime_busy,
+                      "runtime_processing": processing, "runtime_deferred": deferred, "controller_error": controller_error}
+            out.write(json.dumps(sample) + "\n")
+            elapsed = time.monotonic() - started
+            if stable >= 2 or elapsed >= timeout_s:
+                break
+            time.sleep(min(0.2, timeout_s - elapsed))
+    # These counters overlap. Never sum runtime in-flight with scheduler in-flight.
+    observed = [v for v in (scheduler, runtime_busy, processing, deferred) if v is not None]
+    return {"verified_idle": stable >= 2, "elapsed_s": elapsed,
+            "residual_requests": int(max(observed)) if stable >= 2 or any(observed) else None,
+            "before": wall_start, "after": timestamp(), **sample}
+
+
+def run_one(run_dir: Path, run: dict, tasks: list[str], args, *, phase2: dict | None = None) -> dict:
     p = run["params"]
+    timestamp = time.time
+    process_env = None
+    if phase2:
+        from agent.phase2_clock import CLOCK_ENV, anchored_timestamp
+        clock_anchor = time.monotonic(), time.time()
+        timestamp = anchored_timestamp(*clock_anchor)
+        process_env = os.environ | {CLOCK_ENV: ",".join(map(str, clock_anchor))}
     run_dir.mkdir(parents=True, exist_ok=True)
     for f in ("events.jsonl", "scheduler.jsonl", "memory.jsonl", "gpu.jsonl"):
-        (run_dir / f).unlink(missing_ok=True)
-    llama_cmd = [*shlex.split(args.llama_cmd), "-hf", args.model, "--jinja", "--port", str(LLAMA_PORT),
+        path = run_dir / f
+        if phase2 and path.exists():
+            raise FileExistsError(f"Phase 2 attempt would overwrite {path}")
+        if not phase2:
+            path.unlink(missing_ok=True)
+    model_flag = "-m" if phase2 and phase2["mode"] == "gpu" else "-hf"
+    llama_cmd = [*shlex.split(args.llama_cmd), model_flag, args.model, "--jinja", "--port", str(LLAMA_PORT),
                  "-c", str(p["ctx"]), "-np", str(p["np"]), "-kvu", "--metrics", "--cache-ram", str(p["cache_ram"]),
                  *itertools.chain.from_iterable(flag(p[k]) for k, flag in PLACEMENT_FLAGS.items() if k in p)]
+    if phase2:
+        llama_cmd += ["--host", "127.0.0.1"]
     scheduler_cmd = [sys.executable, str(ROOT / "scheduler.py"), "--k", str(p["k"]),
                      "--queue-capacity", "4096", "--max-connections", "4096",  # never reject: failures must come from the model side
                      "--network-timeout", str(args.network_timeout), "--queue-budget", "86400",
                      "--port", str(SCHEDULER_PORT), "--log", str(run_dir / "scheduler.jsonl")]
+    if phase2:
+        scheduler_cmd = [sys.executable, str(ROOT / "scheduler.py"), "--k", str(p["k"]),
+                         "--queue-capacity", str(p["request_queue_capacity"]),
+                         "--max-connections", str(p["request_connections"]),
+                         "--network-timeout", str(args.network_timeout),
+                         "--queue-budget", str(p["request_queue_timeout_s"]),
+                         "--port", str(SCHEDULER_PORT), "--log", str(run_dir / "scheduler.jsonl"), "--phase2-status"]
+        scheduler_cmd.extend(phase2["scheduler_args"])
     if p.get("policy", "fifo") != "fifo":
-        scheduler_cmd += ["--policy", p["policy"], "--kv-budget", str(p["ctx"]),
+        scheduler_cmd += ["--policy", p["policy"], "--kv-budget", str(p.get("kv_budget", p["ctx"])),
                           "--kv-margin-tokens", str(p.get("kv_margin_tokens", 256)),
                           "--kv-headroom", str(p.get("kv_headroom", 0.90))]
     sets = [f"{k}={json.dumps(v)}" for k, v in p.items() if "." in k]  # json literals parse as TOML too
@@ -145,6 +203,11 @@ def run_one(run_dir: Path, run: dict, tasks: list[str], args) -> dict:
                   "--set", f"llm.base_url=http://127.0.0.1:{SCHEDULER_PORT}",
                   "--set", f"llm.read_timeout_s={args.network_timeout}",
                   *itertools.chain.from_iterable(("--set", s) for s in sets)]
+    if phase2:
+        runner_cmd = [sys.executable, "-m", "agent.open_loop", *phase2["runner_args"],
+                      "--set", f"llm.base_url=http://127.0.0.1:{SCHEDULER_PORT}",
+                      "--set", f"llm.read_timeout_s={args.network_timeout}",
+                      *itertools.chain.from_iterable(("--set", s) for s in sets)]
     info = {"condition": run, "tasks": tasks, "llama_cmd": llama_cmd, "scheduler_cmd": scheduler_cmd,
             "runner_cmd": runner_cmd, "platform": sys.platform, "thermal_before": thermal(), "finished": None,
             "python_version": sys.version, "os_platform": platform.platform(),
@@ -152,63 +215,100 @@ def run_one(run_dir: Path, run: dict, tasks: list[str], args) -> dict:
                               for path in [ROOT / "scheduler.py", Path(__file__), ROOT / "scripts/sample_memory.py",
                                            ROOT / "config.toml", ROOT / "uv.lock"]}}
     marker = ROOT / ".source-commit"
-    info["source_base_commit"] = marker.read_text().strip() if marker.exists() else subprocess.run(
+    if phase2:
+        info["mode"] = phase2["mode"]
+        info["clock_anchor"] = {"monotonic_s": clock_anchor[0], "unix_s": clock_anchor[1]}
+        info["started"] = timestamp()
+        files = [*(ROOT / "agent").rglob("*.py"), *ROOT.glob("scripts/phase2_*.py"),
+                 ROOT / "scripts/sample_gpu.py"]
+        info["source_sha256"].update(
+            {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in files})
+    info["source_base_commit"] = marker.read_text().strip() if not phase2 and marker.exists() else subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     (run_dir / "experiment.json").write_text(json.dumps(info, indent=2))
     llama = scheduler = sampler = gpu_sampler = None
     logs = []
     try:
         logs.append(open(run_dir / "llama.log", "w"))
-        llama = subprocess.Popen(llama_cmd, stdout=logs[-1], stderr=subprocess.STDOUT, cwd=ROOT)
+        llama = subprocess.Popen(llama_cmd, stdout=logs[-1], stderr=subprocess.STDOUT, cwd=ROOT,
+                                 start_new_session=bool(phase2), env=process_env)
         wait_until(lambda: (get_json(f"http://127.0.0.1:{LLAMA_PORT}/health") or {}).get("status") == "ok",
                    600, "llama-server", llama)
         props = get_json(f"http://127.0.0.1:{LLAMA_PORT}/props")
-        version = subprocess.run([shlex.split(args.llama_cmd)[0], "--version"], capture_output=True, text=True)
+        version = subprocess.run([*(shlex.split(args.llama_cmd) if phase2 else shlex.split(args.llama_cmd)[:1]),
+                                  "--version"], capture_output=True, text=True)
         info |= {"llama_version": (version.stdout + version.stderr).strip(), "llama_pid": llama.pid,
                  "props": {k: props.get(k) for k in ("model_path", "model_alias", "model_ftype", "total_slots")}
                  | {"n_ctx": props["default_generation_settings"]["n_ctx"]},
-                 "model_sha256": model_sha256(props["model_path"])}
+                 "model_sha256": (None if phase2 and phase2["mode"] == "fixture" else model_sha256(props["model_path"]))}
+        if phase2:
+            if info["props"]["total_slots"] != p["np"]:
+                raise ValueError("runtime /props slot count differs from matrix")
+            if phase2["mode"] == "gpu":
+                if info["model_sha256"] != phase2["pins"]["model_sha256"]:
+                    raise ValueError("loaded model SHA256 differs from matrix")
+                if phase2["pins"]["llama_commit"][:9] not in info["llama_version"]:
+                    raise ValueError("loaded runtime commit differs from matrix")
+                # /props n_ctx may mean per-slot context. Startup log records the shared allocator.
+                startup = (run_dir / "llama.log").read_text(errors="replace")
+                from scripts.phase2_runtime import verify_runtime_log
+                info["runtime_verified"] = verify_runtime_log(startup, p)
 
         logs.append(open(run_dir / "scheduler.out", "w"))
-        scheduler = subprocess.Popen(scheduler_cmd, stdout=logs[-1], stderr=subprocess.STDOUT, cwd=ROOT)
+        scheduler = subprocess.Popen(scheduler_cmd, stdout=logs[-1], stderr=subprocess.STDOUT, cwd=ROOT,
+                                     start_new_session=bool(phase2), env=process_env)
         wait_until(lambda: port_open(SCHEDULER_PORT), 30, "scheduler", scheduler)
         sampler = subprocess.Popen([sys.executable, "-m", "scripts.sample_memory", "--pid", str(llama.pid),
                                     "--url", f"http://127.0.0.1:{LLAMA_PORT}", "--out", str(run_dir / "memory.jsonl"),
-                                    "--interval", str(args.memory_interval)], cwd=ROOT)
-        if shutil.which("nvidia-smi"):  # discrete GPU: the KV pool lives in VRAM, which sample_memory cannot see
+                                    "--interval", str(args.memory_interval)], cwd=ROOT, env=process_env)
+        if shutil.which("nvidia-smi") and (not phase2 or phase2["mode"] == "gpu"):  # discrete GPU: the KV pool lives in VRAM, which sample_memory cannot see
             info["gpu"] = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,driver_version",
                                           "--format=csv,noheader"], capture_output=True, text=True).stdout.strip()
             gpu_sampler = subprocess.Popen([sys.executable, "-m", "scripts.sample_gpu", "--pid", str(llama.pid),
                                             "--out", str(run_dir / "gpu.jsonl"),
-                                            "--interval", str(args.memory_interval)], cwd=ROOT)
+                                            "--interval", str(args.memory_interval)], cwd=ROOT, env=process_env)
         time.sleep(2 * args.memory_interval)  # idle samples before the first request = the baseline footprint
 
-        info["t_runner_start"] = time.time()
+        info["t_runner_start"] = timestamp()
         (run_dir / "experiment.json").write_text(json.dumps(info, indent=2))
         with open(run_dir / "runner.out", "w") as out:
-            try:
-                runner = subprocess.run(runner_cmd, stdout=out, stderr=subprocess.STDOUT, cwd=ROOT,
-                                        timeout=args.run_timeout_s)
-                info["runner_exit_code"] = runner.returncode
-            except subprocess.TimeoutExpired:
-                info["runner_exit_code"] = 124
-                info["run_timeout_s"] = args.run_timeout_s
-        info["t_runner_end"] = time.time()
+            if phase2:
+                runner = subprocess.Popen(runner_cmd, stdout=out, stderr=subprocess.STDOUT, cwd=ROOT,
+                                          start_new_session=True, env=process_env)
+                try:
+                    info["runner_exit_code"] = runner.wait(timeout=args.run_timeout_s)
+                except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+                    stop(runner, signal.SIGINT, timeout_s=5)
+                    info["runner_exit_code"] = 130 if isinstance(error, KeyboardInterrupt) else 124
+                    info["run_timeout_s"] = args.run_timeout_s
+                    info["interrupted"] = isinstance(error, KeyboardInterrupt)
+            else:
+                try:
+                    runner = subprocess.run(runner_cmd, stdout=out, stderr=subprocess.STDOUT, cwd=ROOT,
+                                            timeout=args.run_timeout_s)
+                    info["runner_exit_code"] = runner.returncode
+                except subprocess.TimeoutExpired:
+                    info["runner_exit_code"] = 124
+                    info["run_timeout_s"] = args.run_timeout_s
+        info["t_runner_end"] = timestamp()
+        if phase2:
+            from scripts.phase2_plan import write_json
+            write_json(run_dir / "drain.json", drain_backend(run_dir, p["drain_timeout_s"], p["np"], timestamp))
         time.sleep(2 * args.memory_interval)
     except Exception as error:
         info["setup_or_runner_error"] = f"{type(error).__name__}: {error}"
-        info["failed_at"] = time.time()
+        info["failed_at"] = timestamp()
         (run_dir / "experiment.json").write_text(json.dumps(info, indent=2))
         raise
     finally:
         stop(sampler)
         stop(gpu_sampler)
-        stop(scheduler, signal.SIGINT)  # SIGINT: scheduler drains its queue, then exits
-        stop(llama, signal.SIGINT)
+        stop(scheduler, signal.SIGINT, timeout_s=5 if phase2 else 30)  # Try to drain before forced cleanup.
+        stop(llama, signal.SIGINT, timeout_s=5 if phase2 else 30)
         for f in logs:
             f.close()
     info["thermal_after"] = thermal()
-    info["finished"] = time.time()
+    info["finished"] = timestamp()
     (run_dir / "experiment.json").write_text(json.dumps(info, indent=2))
     return info
 

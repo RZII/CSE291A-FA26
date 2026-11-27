@@ -25,6 +25,7 @@ from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
+from agent.phase2_clock import timestamp
 from agent.client import LLMClient
 from agent.config import DEFAULT_PATH, Config, load_config
 from agent.events import EventLog, Tracer
@@ -34,27 +35,33 @@ from agent.tasks import grade, long_answer, make_tools, select_tasks, system_pro
 LOGS = Path(__file__).resolve().parent.parent / "logs"
 
 
-async def run_task(task: dict, agent_id: str, cfg: Config | None = None, log: EventLog | None = None) -> dict:
+async def run_task(task: dict, agent_id: str, cfg: Config | None = None, log: EventLog | None = None,
+                   *, tokenizer_url: str | None = None) -> dict:
     cfg = cfg or load_config()
-    tracer = Tracer(log, agent_id, task["id"])
-    client = LLMClient(cfg.llm)
-    t_start = time.time()
+    tracer = Tracer(log, agent_id, task["id"], task["type"])
+    t_start = timestamp()
     long = long_answer(task, cfg)
     tracer.emit("task_start", ts=t_start, task_type=task["type"], long_answer=long)
+    client = LLMClient(cfg.llm)
     try:
-        res = await asyncio.wait_for(
-            run_agent(
-                task["question"], system_prompt(task["type"], cfg, long), make_tools(task["type"], cfg, task), client,
-                cfg.agent.max_steps, tracer,
-            ),
-            cfg.agent.task_timeout_s or None,
+        work = run_agent(
+            task["question"], system_prompt(task["type"], cfg, long), make_tools(task["type"], cfg, task), client,
+            cfg.agent.max_steps, tracer, tokenizer_url=tokenizer_url,
         )
+        # Open-loop timeout is owned by the replay and covers admission waiting
+        # plus grading and resource cleanup. Closed-loop keeps its relative limit.
+        res = await work if tracer.phase2 else await asyncio.wait_for(work, cfg.agent.task_timeout_s or None)
     except TimeoutError:  # task_timeout_s hit; the in-flight request (if any) is cancelled, so it has no request_end
         tracer.emit("task_end", status="timeout", steps=None, correct=False, pred=None, em=None, f1=None,
                     error=f"task exceeded {cfg.agent.task_timeout_s:g}s", final_context_tokens=None)
         return {"task_id": task["id"], "agent_id": agent_id, "status": "timeout", "steps": None,
                 "grade": {"pred": None, "correct": False}, "error": "timeout", "t_start": t_start,
-                "t_end": time.time(), "task": task}
+                "t_end": timestamp(), "task": task}
+    except asyncio.CancelledError:
+        if tracer.phase2:
+            tracer.emit("task_end", status="cancelled", steps=None, correct=None, pred=None, em=None, f1=None,
+                        error="runner_cancelled", final_context_tokens=None)
+        raise
     except Exception:
         tracer.emit("task_end", status="crash", error=traceback.format_exc())
         raise
@@ -62,12 +69,14 @@ async def run_task(task: dict, agent_id: str, cfg: Config | None = None, log: Ev
         await client.aclose()
     g = grade(task, res)
     last = res.step_results[-1].timings if res.step_results else None
+    counts = [last.get(name) for name in ("cache_n", "prompt_n", "predicted_n")] if last else []
+    final_context_tokens = sum(counts) if counts and all(type(c) is int for c in counts) else None
     tracer.emit(
         "task_end", status=res.status, steps=res.steps, correct=g["correct"], pred=g["pred"],
         em=g.get("em"), f1=g.get("f1"), error=res.error,
-        final_context_tokens=last["cache_n"] + last["prompt_n"] + last["predicted_n"] if last else 0,
+        final_context_tokens=(final_context_tokens if tracer.phase2 else final_context_tokens or 0),
     )
-    return {
+    result = {
         "task_id": task["id"],
         "agent_id": agent_id,
         "status": res.status,
@@ -75,11 +84,14 @@ async def run_task(task: dict, agent_id: str, cfg: Config | None = None, log: Ev
         "grade": g,
         "error": res.error,
         "t_start": t_start,
-        "t_end": time.time(),
+        "t_end": timestamp(),
         "task": task,
         "messages": res.messages,
         "requests": [{k: v for k, v in asdict(r).items() if k != "message"} for r in res.step_results],
     }
+    if tracer.phase2:
+        result.update(final_answer=res.final_answer, failure_kind=res.failure_kind)
+    return result
 
 
 async def run_batch(tasks: list[dict], n_agents: int, run_fn=run_task, on_result=None) -> list[dict]:
@@ -125,11 +137,11 @@ def main():
         correct = r.get("grade", {}).get("correct")
         print(f"{r['agent_id']:<8} {r['task_id']:<36} status={r['status']:<9} steps={r.get('steps', '-')} correct={correct}", flush=True)
 
-    t0 = time.time()
+    t0 = timestamp()
     results = asyncio.run(run_batch(tasks, args.agents, functools.partial(run_task, cfg=cfg, log=log), save))
     log.close()
     n_correct = sum(r.get("grade", {}).get("correct", False) for r in results)
-    print(f"\n{len(results)} tasks, {args.agents} agents, {time.time() - t0:.1f}s wall | "
+    print(f"\n{len(results)} tasks, {args.agents} agents, {timestamp() - t0:.1f}s wall | "
           f"status {dict(Counter(r['status'] for r in results))} | correct {n_correct}/{len(results)} | -> {out}")
 
 

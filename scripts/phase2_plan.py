@@ -1,0 +1,306 @@
+"""Build, pin and validate the Phase 2 experiment matrix before starting a runtime."""
+from __future__ import annotations
+
+import hashlib
+import itertools
+import json
+import math
+import random
+import re
+import tomllib
+from pathlib import Path
+
+from agent.tasks import DATA, load_tasks, normalize_answer
+
+KINDS = ("gsm8k", "hotpotqa", "longqa")
+HISTORICAL_DEV = dict(zip(KINDS, (10, 10, 20)))
+GROUPS = {
+    "fifo": ("fifo", False, False),
+    "kv": ("kv-admission", False, False),
+    "working-set": ("kv-admission", True, False),
+    "agentgate": ("kv-admission", True, True),
+}
+RESOURCES = {
+    "ctx": 65536, "np": 8, "cache_ram": 8192, "ngl": 99, "kv_offload": True, "fit": "off", "lv": 4,
+    "agents": 16, "task_queue_capacity": 64, "request_queue_capacity": 64, "request_connections": 128,
+    "request_queue_timeout_s": 600.0, "network_timeout_s": 600.0, "memory_interval_s": 0.5, "drain_timeout_s": 60.0,
+    "cooldown_s": 10.0, "arrival_lag_limit_s": 0.5,
+}
+AGENT = {
+    "agent.max_steps": 16, "agent.task_timeout_s": 600, "tasks.response_length": "short",
+    "tools.python_delay_s": 3.0, "tools.search_delay_s": 3.0, "llm.cache_prompt": True,
+}
+DIGEST = re.compile(r"[0-9a-f]{64}")
+LABEL = re.compile(r"[a-z0-9][a-z0-9-]*")
+
+
+class Blocked(ValueError):
+    """An experiment requires a missing input, decision or environment."""
+
+
+def digest(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False,
+                                     ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def read_json(path: Path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_json(path: Path, value) -> None:
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def file_hash(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def checked_file(root: Path, ref: dict, label: str) -> Path:
+    if not isinstance(ref, dict) or not ref.get("path") or not DIGEST.fullmatch(str(ref.get("sha256", ""))):
+        raise Blocked(f"{label} needs path and SHA256")
+    path = (root / ref["path"]).resolve()
+    if not path.is_file() or file_hash(path) != ref["sha256"]:
+        raise Blocked(f"{label} missing or SHA256 mismatch: {path}")
+    return path
+
+
+def task_catalog() -> dict:
+    catalog = {}
+    for kind in KINDS:
+        for index, task in enumerate(load_tasks(kind)):
+            if task["id"] in catalog or task["type"] != kind:
+                raise ValueError(f"repeated dataset ID or wrong task type: {task['id']}")
+            catalog[task["id"]] = task | {"index": index}
+    return catalog
+
+
+def manifests(root: Path, split: dict, *, need_test: bool) -> tuple[dict, dict]:
+    def load(name):
+        path = checked_file(root, split.get(name), f"C {name} manifest")
+        value = read_json(path)
+        if value.get("partition") != name or value.get("frozen") is not True:
+            raise Blocked(f"{path} needs partition={name}, frozen=true")
+        entries = value.get("tasks", [])
+        rows = {row["task_id"]: row for row in entries}
+        if not rows or len(rows) != len(entries):
+            raise Blocked(f"{path} has no tasks or duplicate task IDs")
+        for task_id, row in rows.items():
+            task = catalog.get(task_id)
+            if task is None or row.get("task_type") != task["type"] or not row.get("source_id"):
+                raise Blocked(f"{path} has an unknown task/type or missing source_id: {task_id}")
+        return rows
+
+    catalog = task_catalog()
+    audit = read_json(checked_file(root, split.get("audit"), "C source/leakage audit"))
+    if audit.get("approved") is not True or not audit.get("method") or not audit.get("known_observed_task_ids"):
+        raise Blocked("C source/leakage audit needs approved=true, method and known_observed_task_ids")
+    dev = load("development")
+    test = load("test") if need_test else {}
+    if test:
+        observed = set(audit["known_observed_task_ids"])
+        observed.update(task_id for task_id, t in catalog.items()
+                        if t["index"] < (40 if t["type"] == "longqa" else HISTORICAL_DEV[t["type"]]))
+        for name, left, right in (
+            ("task IDs", set(dev), set(test)),
+            ("previously observed IDs", observed, set(test)),
+            ("source IDs", {r["source_id"] for r in dev.values()}, {r["source_id"] for r in test.values()}),
+            ("normalized questions", {normalize_answer(catalog[k]["question"]) for k in dev},
+             {normalize_answer(catalog[k]["question"]) for k in test}),
+        ):
+            if left & right:
+                raise Blocked(f"development/test leakage check failed for {name} ({len(left & right)} overlaps)")
+    return dev, test
+
+
+def profiles_for(stage: str, spec: dict, root: Path) -> list[dict]:
+    def profile(name, group, k, **parameters):
+        return {"profile": name, "group": group, "k": k, "parameters": parameters}
+
+    fifo = [profile(f"fifo-k{k}", "fifo", k) for k in (1, 2, 4)]
+    kv = [profile(f"kv-k{k}-b{b}-m{m}-h{round(h * 1000)}", "kv", k,
+                  kv_budget=b, kv_margin_tokens=m, kv_headroom=h)
+          for k, b, m, h in itertools.product((1, 2, 4), spec.get("kv_budgets", [spec["resource"]["ctx"]]),
+                                             spec.get("kv_margins", [256]), spec.get("kv_headrooms", [0.9]))]
+    if stage == "smoke" and spec.get("test_adapters") is True:
+        request_settings = kv[0]["parameters"]
+        return fifo + kv + [
+            profile("working-set-fixture", "working-set", 2, **request_settings, working_set_budget=32768),
+            profile("agentgate-fixture", "agentgate", 2, **request_settings, working_set_budget=32768,
+                    reuse_low=0.4, reuse_high=0.7, min_k=1, max_k=4, window_requests=20),
+        ]
+    if stage in {"smoke", "pilot", "development"}:
+        return fifo + kv
+    if stage not in {"tuning", "final"}:
+        raise ValueError(f"unknown stage {stage}")
+    selections = spec.get("selections", {})
+    split = spec.get("split", {})
+    baseline = read_json(checked_file(root, selections.get("baseline"), "D fixed FIFO and KV selection"))
+    if (baseline.get("status") != "selected" or baseline.get("stage") != "development"
+            or baseline.get("mode") != "gpu" or not baseline.get("candidates") or not baseline.get("inputs")):
+        raise Blocked("D baseline selection needs a completed GPU development result")
+    if baseline.get("development_split") != split.get("development"):
+        raise Blocked("D fixed baseline was selected on a different frozen development manifest")
+    prior_controls = baseline.get("control", {})
+    def runtime_pins(pins):
+        return {key: value for key, value in pins.items() if key != "project_commit"}
+
+    if (any(prior_controls.get(key) != spec[key] for key in ("resource", "agent", "data_sha256"))
+            or runtime_pins(prior_controls.get("pins", {})) != runtime_pins(spec.get("pins", {}))):
+        raise Blocked("D fixed baseline was selected with different shared agent or pinned runtime settings")
+    base = []
+    for group in ("fifo", "kv"):
+        chosen = baseline.get(group)
+        if chosen not in (fifo if group == "fifo" else kv):
+            raise Blocked(f"D {group} selection does not match the development candidate grid")
+        base.append(chosen)
+    if stage == "tuning":
+        kv_settings = base[1]["parameters"]
+        return [profile(f"agentgate-b{b}-r{i + 1}", "agentgate", 2, **kv_settings,
+                        working_set_budget=b, reuse_low=low, reuse_high=high, min_k=1, max_k=4,
+                        window_requests=20)
+                for b in (32768, 49152, 65536)
+                for i, (low, high) in enumerate(((0.4, 0.7), (0.6, 0.85)))]
+    frozen = read_json(checked_file(root, selections.get("agentgate"), "C frozen AgentGate selection"))
+    if frozen.get("status") != "frozen" or frozen.get("stage") != "tuning" or not frozen.get("reason"):
+        raise Blocked("C AgentGate selection needs status=frozen, stage=tuning and a selection reason")
+    evidence = read_json(checked_file(root, frozen.get("evidence"), "C GPU tuning summary"))
+    chosen = frozen.get("chosen", {})
+    if (chosen.get("group") != "agentgate" or chosen != evidence.get("chosen")
+            or evidence.get("status") != "eligible" or evidence.get("stage") != "tuning"
+            or evidence.get("mode") != "gpu" or evidence.get("development_split") != split.get("development")
+            or evidence.get("baseline") != base[0] or evidence.get("control") != prior_controls):
+        raise Blocked("C frozen AgentGate choice needs matching eligible GPU tuning evidence")
+    allowed = profiles_for("tuning", spec, root)
+    if chosen not in allowed:
+        raise Blocked("C frozen AgentGate choice needs an eligible configured candidate")
+    # Groups 2 and 3 share fixed K and settings. Group 4 introduces its controller and its frozen initial K.
+    gate = profile("working-set", "working-set", base[1]["k"], **base[1]["parameters"],
+                   working_set_budget=chosen["parameters"]["working_set_budget"])
+    return base + [gate, chosen]
+
+
+def make_design(path: Path, stage: str) -> dict:
+    path = path.resolve()
+    source = tomllib.loads(path.read_text())
+    spec = source | {"resource": RESOURCES | source.get("resource", {}), "agent": AGENT | source.get("agent", {})}
+    root = path.parent
+    mode = "fixture" if stage == "smoke" else "gpu"
+    settings = spec["resource"]
+    if set(settings) != set(RESOURCES):
+        raise ValueError(f"unknown shared resource settings: {set(settings) - set(RESOURCES)}")
+    for key, default in RESOURCES.items():
+        value = settings[key]
+        if (type(default) is int and (type(value) is not int or value < (0 if key == "task_queue_capacity" else 1))
+                or type(default) is float and (type(value) not in (int, float) or not math.isfinite(value)
+                                               or (value < 0 if key == "cooldown_s" else value <= 0))
+                or type(default) in (str, bool) and type(value) is not type(default)):
+            raise ValueError(f"invalid shared resource setting {key}: {value!r}")
+    if stage == "final" and any(settings[k] != RESOURCES[k] for k in ("ctx", "np", "cache_ram", "kv_offload")):
+        raise Blocked("final main comparison needs the shared 65536-token GPU KV pool, 8 slots and 8192 MiB cache")
+    if (mode == "gpu" and (settings["ngl"] < 1 or not settings["kv_offload"])
+            or settings["request_connections"] < settings["agents"]):
+        raise ValueError("GPU offload and enough request connections for the task cap are required")
+    if spec["agent"]["agent.task_timeout_s"] <= 0:
+        raise ValueError("Phase 2 requires a positive task deadline")
+    dataset_files = [DATA / f"{kind}_50.jsonl" for kind in KINDS]
+    corpus = spec["agent"].get("tasks.hotpotqa_corpus", "hotpotqa_corpus.jsonl")
+    if Path(corpus).name != corpus:
+        raise ValueError("HotpotQA corpus must name a file inside data/")
+    dataset_files.append(DATA / corpus)
+    spec["data_sha256"] = {p.name: file_hash(p) for p in dataset_files}
+    profiles = profiles_for(stage, spec, root)
+    if len({profile["profile"] for profile in profiles}) != len(profiles):
+        raise ValueError("candidate grid generates repeated profile IDs")
+    for profile in profiles:
+        params = profile["parameters"]
+        if profile["k"] > settings["np"] or params.get("max_k", 0) > settings["np"]:
+            raise ValueError("request concurrency exceeds runtime slots")
+        if profile["group"] != "fifo" and (
+                not 0 < params["kv_budget"] <= settings["ctx"] or params["kv_margin_tokens"] < 0
+                or not 0 < params["kv_headroom"] <= 1):
+            raise ValueError(f"invalid request budget profile {profile['profile']}")
+    catalog = task_catalog()
+    split = spec.get("split", {})
+    if stage in {"smoke", "pilot"}:
+        pool_ids = {task_id for task_id, t in catalog.items() if t["index"] < HISTORICAL_DEV[t["type"]]}
+        partition = "historical-development"
+    else:
+        dev, test = manifests(root, split, need_test=stage == "final")
+        pool_ids = set(test if stage == "final" else dev)
+        partition = "test" if stage == "final" else "development"
+    by_kind = {kind: sorted(k for k in pool_ids if catalog[k]["type"] == kind) for kind in KINDS}
+    scenarios = spec["scenario"]
+    repeats = spec["repeats"]
+    if type(repeats) is not int or repeats < 1:
+        raise ValueError("repeats must be a positive integer")
+    if stage in {"development", "tuning", "final"} and repeats < 3 and not spec.get("repeat_decision"):
+        raise Blocked("a reduced formal repeat count needs the team's pre-result repeat_decision")
+    if stage != "smoke" and not scenarios:
+        raise Blocked("missing paired scenarios")
+    mixes_and_rates = {(s["mix"], s["arrival_rate"]) for s in scenarios.values()}
+    required = {("mixed", "light"), ("mixed", "queued")}
+    if stage in {"development", "final"}:
+        required |= set(itertools.product(("short", "long"), ("light", "queued")))
+    if stage == "final":
+        required.add(("mixed", "high"))
+    if stage not in {"smoke", "pilot"} and not required <= mixes_and_rates:
+        raise Blocked(f"missing paired mix/rate conditions: {sorted(required - mixes_and_rates)}")
+    if stage == "tuning" and (mixes_and_rates != required or len(scenarios) != 2):
+        raise Blocked("tuning uses the paired mixed light and queued conditions")
+    if stage == "final" and not any(s.get("low_benefit") is True for s in scenarios.values()):
+        raise Blocked("final matrix must identify a low-benefit scenario")
+    if len(mixes_and_rates) != len(scenarios):
+        raise ValueError("mix/rate labels must uniquely identify scenarios")
+    for mix in {m for m, _ in mixes_and_rates}:
+        if len({tuple(row.get(kind, 0) for kind in KINDS)
+                for row in scenarios.values() if row["mix"] == mix}) > 1:
+            raise ValueError(f"{mix}: vary time spacing on the same task mix and count")
+    for mix, rate in mixes_and_rates:
+        by_rate = {s["arrival_rate"]: s["interval_s"] for s in scenarios.values() if s["mix"] == mix}
+        if ("light" in by_rate and "queued" in by_rate and by_rate["queued"] >= by_rate["light"]
+                or "high" in by_rate and "queued" in by_rate and by_rate["high"] >= by_rate["queued"]):
+            raise ValueError(f"{mix}: intervals must decrease from light to queued to high")
+    traces = {}
+    jobs = []
+    from agent.open_loop import make_trace
+    for name, scenario in scenarios.items():
+        if not LABEL.fullmatch(name):
+            raise ValueError(f"invalid scenario name {name}")
+        mix, rate = scenario["mix"], scenario["arrival_rate"]
+        counts = [scenario.get(kind, 0) for kind in KINDS]
+        interval = scenario["interval_s"]
+        if not isinstance(interval, (int, float)) or isinstance(interval, bool) or not math.isfinite(interval) or interval < 0:
+            raise ValueError(f"{name}: interval_s must be finite and nonnegative")
+        if any(type(n) is not int or not 0 <= n <= len(by_kind[kind]) for kind, n in zip(KINDS, counts)):
+            raise ValueError(f"{name}: task counts outside the available split")
+        short = counts[0] > 0 and counts[1] > 0
+        if mix not in {"short", "long", "mixed"} or (
+                mix == "short" and (not short or counts[2])
+                or mix == "long" and (any(counts[:2]) or not counts[2])
+                or mix == "mixed" and (not short or not counts[2])):
+            raise ValueError(f"{name}: task counts do not match the declared mix")
+        for repeat in range(repeats):
+            seed = spec["seed"]
+            rng = random.Random(f"{seed}/{mix}")
+            task_ids = [t for kind, count in zip(KINDS, counts) for t in rng.sample(by_kind[kind], count)]
+            rng.shuffle(task_ids)
+            key = f"{name}-r{repeat}"
+            traces[key] = make_trace([(t, catalog[t]["type"], i * interval) for i, t in enumerate(task_ids)], seed)
+            for profile in profiles:
+                jobs.append(profile | {"scenario": name, "mix": mix, "arrival_rate": rate, "replicate": repeat,
+                                       "trace": key, "job_id": f"{key}--{profile['profile']}"})
+    random.Random(spec["order_seed"]).shuffle(jobs)
+    return {"schema_version": 1, "stage": stage, "mode": mode, "repeats": repeats, "partition": partition,
+            "resource": settings, "agent": spec["agent"], "pins": spec.get("pins", {}),
+            "components": spec.get("components", {}), "split": split, "selections": spec.get("selections", {}),
+            "scenarios": scenarios, "seed": spec["seed"], "order_seed": spec["order_seed"],
+            "repeat_decision": spec.get("repeat_decision"),
+            "data_sha256": spec["data_sha256"], "traces": traces, "jobs": jobs}
+
+
+def checked_plan(design: dict, original: dict) -> str:
+    if design != original.get("design") or digest(design) != original.get("design_sha256"):
+        raise Blocked("plan does not match the current spec, inputs or matrix SHA256")
+    return original["design_sha256"]

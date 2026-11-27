@@ -27,6 +27,7 @@ Runs until SIGTERM / SIGINT, or until the process exits.
 import argparse
 import ctypes
 import json
+import os
 import re
 import signal
 import subprocess
@@ -121,10 +122,10 @@ def metric_fields(base_url: str) -> dict:
     return {k: float(found[k]) if k in found else None for k in METRICS}
 
 
-def sample(pid: int, base_url: str) -> dict:
+def sample(pid: int, base_url: str, timestamp=time.time) -> dict:
     rss, footprint = process_memory(pid)
     return {
-        "ts": time.time(), "rss_mb": round(rss, 1), "footprint_mb": round(footprint, 1),
+        "ts": timestamp(), "rss_mb": round(rss, 1), "footprint_mb": round(footprint, 1),
         "sys_available_mb": round(available(), 1), **slot_fields(base_url), **metric_fields(base_url),
     }
 
@@ -136,6 +137,9 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--interval", type=float, default=0.5)
     args = p.parse_args()
+    timestamp = time.time
+    if "CSE291_PHASE2_CLOCK_ANCHOR" in os.environ:
+        from agent.phase2_clock import timestamp
 
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     with open(args.out, "a", encoding="utf-8") as f:
@@ -143,7 +147,7 @@ def main():
             while True:
                 t0 = time.monotonic()
                 try:
-                    row = sample(args.pid, args.url)
+                    row = sample(args.pid, args.url, timestamp)
                 except (ProcessLookupError, FileNotFoundError):
                     return  # server gone
                 f.write(json.dumps(row) + "\n")

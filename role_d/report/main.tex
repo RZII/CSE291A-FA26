@@ -1,0 +1,139 @@
+\documentclass[10pt,letterpaper,twocolumn]{article}
+\usepackage[total={7in,9in},centering,footskip=0.36in]{geometry}
+\usepackage{mathptmx,graphicx,booktabs}
+\usepackage[hidelinks,bookmarks=false]{hyperref}
+\setlength{\columnsep}{0.23in}
+\setlength{\parindent}{1em}
+\setlength{\parskip}{0pt}
+\setlength{\emergencystretch}{1em}
+\pagestyle{plain}
+\raggedbottom
+\setcounter{topnumber}{3}
+\renewcommand{\dbltopfraction}{0.85}
+\setlength{\dbltextfloatsep}{10pt}
+
+\newif\ifteamready
+\teamreadytrue
+\IfFileExists{generated/results.tex}{}{\teamreadyfalse}
+\IfFileExists{working-set.tex}{}{\teamreadyfalse}
+\IfFileExists{adaptive-k.tex}{}{\teamreadyfalse}
+\IfFileExists{parameter-selection.tex}{}{\teamreadyfalse}
+\IfFileExists{findings.tex}{}{\teamreadyfalse}
+
+\title{AgentGate: Memory-Aware Admission for Tool-Using Agents}
+\author{CSE 291A Team}
+\date{\ifteamready December 2026\else Evaluation draft \textbar{} November 2026\fi}
+
+\begin{document}
+\maketitle
+\fontsize{10pt}{12pt}\selectfont
+\begin{abstract}
+Tool-using agents alternate between language-model requests and tool execution, retaining context across steps. On one memory-constrained GPU, an inference request limit controls concurrent execution but leaves the number of unfinished contexts unconstrained. AgentGate combines a task working-set gate, a request token reservation, and a feedback controller for the request limit. We assess useful work through the rate of correctly answered tasks, together with latency, failures, and memory use under replayed mixed arrivals. The evaluation isolates the task gate and feedback controller against a development-tuned FIFO baseline and a request-only variant. \ifteamready\else This draft reports historical observations and describes the open-loop evaluation protocol. The four-policy GPU evaluation is pending.\fi
+\end{abstract}
+
+\section{Problem and motivation}
+Agents repeatedly extend a conversation with model output and tool results. Short agents can spend much of their wall time waiting for tools; long agents can return from a tool with thousands of previously processed tokens. Starting many agents fills the ready queue and can improve batching. It also enlarges the set of histories that may soon be reused. A fixed request concurrency limit $K$ counts in-flight model requests. An unfinished agent that is waiting for a tool still contributes to the expected working set.
+
+\paragraph{Phase 1 observations.}
+The historical experiments used closed-loop workers, an NVIDIA L4, and Qwen3-4B-Instruct-2507 in Q8\_0 precision \cite{qwen,phaseone}. With eight short-task agents and a 32,768-token pool, raising $K$ from one to four increased answered throughput from 32.9 to 55.2 tasks per minute and lowered request queue p95 from 6.14 to 1.00 seconds. Each condition answered 60 of 60 task executions and scored 51 correct. Raising $K$ had much less effect with two agents. At $K=2$ with four agents, increasing tool delay from zero to ten seconds lowered answered throughput from 53.4 to 16.0 tasks per minute. In the short-context mixed reply-length condition, the short-reply subgroup p95 increased from 9.76 to 15.87 seconds. The experiment mixed output lengths through prompts. The open-loop study mixes task types while holding response settings fixed.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.97\textwidth]{../historical/phase1_aws.pdf}
+  \caption{Historical Phase 1 on one L4. Left, answered throughput. Right, share without an answer across 60 task executions per point. Error bars show sample standard deviations over three repeats. The workloads and resource conditions in the two panels belong to separate closed-loop sweeps.}
+  \label{fig:phaseone}
+\end{figure*}
+
+\paragraph{Long contexts.}
+At $K=4$, 16 LongQA agents, and 65,536 GPU KV tokens, 19 of 60 original Phase 1 executions timed out. All 60 answered at 98,304 tokens. Sampled process VRAM increased from 13,668 to 18,308 MiB. The smaller pool showed several more large prefill requests and no pool-full log messages under this particular condition. It also showed a completion p50 of 65.6 seconds with the automatic host cache, 149.7 seconds when the host cache was disabled, and 137.7 seconds without prefix reuse. These observations are consistent with longer histories losing reuse and needing additional prompt processing. Context replacement, allocator state, concurrent decoding, and prefill contention were not varied independently. The later 65,536-token reproduction had 12 timeouts plus five context overflows, underscoring that the exact failure mix also varies \cite{validation}.
+
+\paragraph{Why tune the baseline.}
+In a subsequent closed-loop, pure LongQA comparison at 65,536 tokens, request-level KV admission obtained 1.408 correct tasks per runner minute, versus 0.901 for the original $K=4$ FIFO and 1.625 for the development-selected $K=1$ FIFO. The corresponding total scores were 29, 25, and 30 out of 60. The request-budget policy avoided four timeouts observed at $K=4$. The lower-$K$ comparison shows the cost of attributing a gain to a mechanism while using an untuned baseline. Its development selection used ten LongQA questions and three repeats. The present baseline selection uses a separate mixed workload and two arrival conditions.
+
+\section{Design}
+The evaluated system consists of an open-loop task source, a task admission queue, a scheduler proxy, and one llama.cpp backend \cite{llama}. A task joins at a fixed scheduled time and competes for a bounded number of active agent places. The model calls made by a started agent enter the request scheduler. This division lets a policy keep a new agent pending while model requests from admitted agents continue. Automatic llama.cpp host prompt cache and prefix reuse remain enabled in the main comparison. Save and restore probes from the prior study verified hand-operated slot serialization for a small prompt; the evaluation uses the existing automatic runtime cache.
+
+\subsection{Task working-set gate}
+\InputIfFileExists{working-set.tex}{}{%
+The proposed gate accounts for the estimated context of every started, unfinished agent, including time spent executing and waiting on tools. A new task may wait if its estimated context would exceed the soft budget. The planned estimate combines the latest measured input length and a development-derived allowance for future growth. Increases for already-started tasks affect later admission decisions. Task completion, cancellation, timeout, and exception release the task reservation. A single oversized task can enter when no other task is active, allowing progress despite estimation error. The estimate represents demand for reusable history across agents. Its unit is logical tokens, and its accuracy depends on the tokenizer, observed growth, and actual reuse.}
+
+\subsection{Request reservation and adaptive concurrency}
+The existing KV policy estimates rendered input size and reserves it together with the configured maximum output and a margin. It checks the sum of in-flight reservations against the request-budget limit times a headroom fraction, while keeping request admission ordered. This term approximates near-term active requests. It uses different lifetimes and information from the task gate. The old validation measured mean estimation time of roughly 145 ms per request with runtime API calls included. Queue wait for reservation is part of the request timeline.
+
+\InputIfFileExists{adaptive-k.tex}{}{%
+The adaptive policy is designed to set $K$ within a bounded range. A context-overflow signal can reduce the cap for subsequent admissions. Feedback windows with sufficient continuation measurements inform the reuse-based rule. The upward rule also observes backend backlog and available request budget. A reduction of the cap leaves active requests to exit normally. For each decision, the evaluator needs the effective limit, observed window size, eligibility, and reason. The precise thresholds and window definition are recorded with the frozen development configuration.}
+
+\section{Evaluation setup}
+\subsection{Hardware, model, and application}
+The candidate hardware is an AWS g6.2xlarge with one NVIDIA L4. The model is Qwen3-4B-Instruct-2507 at Q8\_0 precision, with all layers and KV on GPU. We plan a shared pool of 65,536 GPU KV tokens, eight slots, and 8192 MiB of automatic host prompt cache. The historical model SHA256 begins \texttt{260b5b5b6ad73e44d}. The server was build 11669, commit \texttt{620d2225c}. The complete hash, binary and source revision, build options, GPU, driver, and effective startup settings travel with the new runs. If the runtime or hardware changes, the resulting experiment describes that new environment.
+
+The application uses GSM8K \cite{gsm8k} with a Python tool and HotpotQA \cite{hotpotqa} with corpus retrieval for short tasks. The local LongQA workload uses LongBench-derived documents \cite{longbench}. It combines document-page tool calls with follow-up inference, so additional pages usually add context over several requests. The existing task prompts, tool behavior, and grading code apply throughout the main comparison. We hold decoding, seed, output cap, agent step cap, task and request deadline settings, and extra tool wait constant across policies in each condition. A three-second additional tool wait is the candidate pilot setting. The grading script distinguishes yielded answers, exact or accepted answers under the workload's documented rules, and requests whose task never produced an answer.
+
+\subsection{Open-loop traces and reproducibility}
+Each run replays an ordered schedule containing task identity and planned arrival offset. Light traces aim for little waiting, a second rate targets observable queueing, and a high-rate condition probes overload. Short-only or sparse arrival conditions can reveal policy overhead when memory pressure is low. The task identity sequence and time offsets are shared across policies in every matched repeat. The trace hash pins the IDs and timing. Seed and frozen resource and application settings accompany the replay.
+
+The task-end clock is measured relative to the scheduled arrival. The task deadline therefore applies while a task sits in the admission queue. Starting with a depleted budget preserves only the remaining wall-clock time. An arrival can be refused when the queue is full, and the harness records its terminal state. Client cancellation closes the downstream stream. Proxy or llama.cpp requests can remain active after a client stops awaiting them. We record the observed backend drain and do not include its duration in the primary makespan. Assignment of pending jobs is independent of task completions, so batching and overload can be compared under the same offered arrival sequence.
+
+Each independent repeat begins with a fresh llama.cpp process, clearing the runtime caches. We retain the run order, runtime configuration, setup and sampling files, and drain status. Process startup and any predeclared warmup are kept separate from measurement. The OS page cache may persist. We pair all policies on each trace and seed, permute the planned run order, and retain invalidated or interrupted attempts with their diagnostics. A repeated trace measures variability from runtime and execution order; independent questions are counted from the frozen manifest.
+
+\subsection{Baseline selection and matched comparisons}
+We predeclare two mixed development arrival conditions for the $K=1,2,4$ sweep. After checking task coverage, correctness and timeout records, we average correctness-qualified throughput over repeats at each rate and give both rate means equal weight. Exact ties prefer fewer mean timeouts, then the smaller $K$. The request-only policy is tuned on development traces and its frozen settings are shared with the task-gate variants for the ablations. We use held-out traces after dataset and configuration freeze. The four comparisons are shown in Table~\ref{tab:groups}. The initial cap or fixed cap used to isolate the adaptive controller is recorded explicitly.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.3pt}
+\begin{tabular}{@{}clccc@{}}
+\toprule
+Group & Policy & Task gate & Request KV & $K$ \\
+\midrule
+1 & FIFO baseline & no & no & fixed \\
+2 & Request-only & no & yes & fixed \\
+3 & Working set & yes & yes & fixed \\
+4 & AgentGate & yes & yes & adaptive \\
+\bottomrule
+\end{tabular}
+\caption{Main policy groups. Eligible traces have identical offered work and effective environment controls.}
+\label{tab:groups}
+\end{table}
+
+\InputIfFileExists{parameter-selection.tex}{}{%
+The candidate working-set limits are 32,768, 49,152, and 65,536 tokens. Candidate low/high reuse thresholds are 0.40/0.70 and 0.60/0.85. The pilot plan starts $K$ at two and considers feedback windows of 20 terminal model requests. Development policy comparisons retain the two workload rates, counts, short-task latency and timeout risk, long-task timeout risk, measured feedback-window coverage, and the reasons for any unsuccessful candidate. Observed thresholds and limits are candidates until the team freezes them.}
+
+\section{Measurement and results}
+\subsection{Metrics and validity}
+The offered count equals the number of trace entries. We separate started tasks, answered tasks, correct and incorrect answers, errors, timeouts, refusals, and cancellations. One terminal event must match each offered identity. The scoring denominator retains tasks which waited until timeout or were rejected. For scheduled arrival $a_i$ and terminal time $d_i$, end-to-end latency is $d_i-a_i$. Admission waiting is measured from $a_i$ to actual start for admitted tasks, with queued timeout and refusal reported as separate outcomes. We report medians and p95 for all terminal tasks and for tasks that answer; the interpretation of fast failures differs between these views.
+
+Correct-task throughput is the number of correct answers divided by elapsed time from the first planned arrival to the last terminal event under the common deadline policy. Throughput is read alongside absolute correct counts and outcomes. The check is necessary even with a correctness numerator, because early error returns may shorten the observed makespan. We summarize request queue time, service time, tool wait, output count, and elapsed drain separately. Request IDs join runner and scheduler events; parser errors inside HTTP streams require inspecting runtime or client evidence after a successful HTTP status.
+
+Physical server GPU memory and host RSS come from time samples, whose peaks are lower-resolution estimates of actual transient maxima. Runtime slot token counters refer to reported occupancy. Request token reservations and task working-set estimates describe policy accounting. The configured GPU KV pool is preallocated. A memory intervention can reduce overflow or repeated prompt work while leaving physical VRAM nearly constant. Cache reuse for eligible LongQA continuations weights the observed cached token numerator by the total measured prompt token denominator. Missing token measurements limit coverage, and
+\texttt{prompt\_n} can include newly added content. Cache saves and restores use identifiable runtime log events where available.
+
+\subsection{Main results and ablations}
+\InputIfFileExists{generated/results.tex}{}{%
+\textit{The four-policy GPU dataset is pending.} Historical evidence in Figure~\ref{fig:phaseone} establishes the original dependence on $K$ and pool size. The final results table will be generated from the audited final-stage GPU comparison. Fixture runs exercise trace replay and logging, and do not populate this table.}
+
+\InputIfFileExists{findings.tex}{}{%
+The primary comparison is AgentGate versus tuned FIFO on fixed mixed traces across rates. The three adjoining group contrasts test the request reservation, task gate, and feedback controller separately. An interpretation should relate correctness-qualified throughput and absolute scores to task waiting, request occupancy and reuse. A lower effective $K$ may improve reliability under pressure or reduce batching on short tasks. A task budget may defer long jobs or improve the time they subsequently spend in service. Evidence on these mechanisms will be evaluated together with the observed low-benefit condition and run-to-run variability.}
+
+\subsection{Fairness and overhead}
+We stratify by short versus LongQA tasks and compare offered counts, correctness, timeout and failure rate, admission waiting, p95 completion, maximal wait and censoring. In particular, the subset that answers can lose its longest members when the policy defers difficult tasks. The offered denominator and per-task timing prevent this survivorship effect from being treated as universally lower latency. We retain per-repeat data, sample standard deviations or ranges, and the effective number of observed samples for optional fields. We measure decision time separately from waiting for clearance, backend request time, and tool latency. Requests without timing fields remain in the coverage audit.
+
+\section{Limitations and reproducibility}
+The historical cache probes operate under one GPU and model, and the dataset is small. Mix, tool delay and slot settings may move the operating point at which a task gate is beneficial. Retention behavior is specific to the recorded llama.cpp revision and cache configuration. Request and task pressure can change with interleaving even under deterministic decoding. Tool stalls use a controlled delay with real local tools; production network delays or model heterogeneity could yield different phase overlap.
+
+Two measurement issues surfaced during prior reproduction. First, a slot metric already included decoded tokens; adding a separate decoded counter inflated the estimate. Later measurements preserve an estimator version so that occupancy can be interpreted on the correct scale. Second, 15 in-flight requests lacked a client terminal record after task timeout in the 27-run verification archive. The request audit marked those observations as censored. Agent tasks themselves were traceable through unique terminal outcomes. The new harness records client and backend lifecycle evidence separately and carries unresolved drain state into run validation.
+
+The repository contains the runtime startup matrix, workload data, tool and grade definitions, source history, run trace, event and sample logs, and commands for extracting the same metrics and plots. The historical evidence program reads the original Phase 1 directories and the AWS verification archive without changing them. The new result workflow begins at the predeclared matrix, consumes full raw artifacts, and exports paired comparison tables, figures and a report table. The exact development and held-out manifests, code commit, versions, resource approval, and configuration hashes belong in the final experiment record.
+
+\clearpage
+\begin{thebibliography}{9}
+\bibitem{phaseone} CSE 291A project team. \emph{Phase 1 AWS results and analysis}. 2026. \href{https://github.com/RZII/CSE291A-FA26/blob/6844e8b791c1debe7a5941eedba934968f4470bd/phase1/report.md}{Project repository}.
+\bibitem{validation} CSE 291A project team. \emph{AWS reproduction, runtime probes, and held-out policy validation}. 2026. \href{https://github.com/RZII/CSE291A-FA26/blob/6844e8b791c1debe7a5941eedba934968f4470bd/docs/aws_validation_results.md}{Project repository}.
+\bibitem{llama} G. Gerganov and contributors. \emph{llama.cpp}, build revision \texttt{620d2225c}. \href{https://github.com/ggml-org/llama.cpp/tree/620d2225c}{Source repository}.
+\bibitem{qwen} Qwen team. \emph{Qwen3-4B-Instruct-2507}. \href{https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507}{Model card}.
+\bibitem{gsm8k} K. Cobbe et al. \emph{Training Verifiers to Solve Math Word Problems}. 2021. \href{https://arxiv.org/abs/2110.14168}{arXiv:2110.14168}.
+\bibitem{hotpotqa} Z. Yang et al. \emph{HotpotQA: A Dataset for Diverse, Explainable Multi-hop Question Answering}. EMNLP, 2018. \href{https://aclanthology.org/D18-1259/}{ACL Anthology}.
+\bibitem{longbench} Y. Bai et al. \emph{LongBench: A Bilingual, Multitask Benchmark for Long Context Understanding}. ACL, 2024. \href{https://aclanthology.org/2024.acl-long.172/}{ACL Anthology}.
+\end{thebibliography}
+\end{document}

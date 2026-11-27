@@ -43,22 +43,40 @@ except BaseException as e:
 
 async def run_python(code: str, timeout_s: float, max_output_chars: int) -> str:
     with tempfile.TemporaryDirectory() as cwd:
-        proc = await asyncio.create_subprocess_exec(
+        spawn = asyncio.create_task(asyncio.create_subprocess_exec(
             sys.executable, "-I", "-c", RUNNER,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
             cwd=cwd, start_new_session=True,  # own process group, so a timeout kills any children too
-        )
+        ))
         try:
-            out, _ = await asyncio.wait_for(proc.communicate(code.encode()), timeout_s)
+            proc = await asyncio.shield(spawn)
+        except asyncio.CancelledError:
+            # Process creation can finish after the caller's deadline expires.
+            proc = await spawn
+            await stop_python(proc)
+            raise
+        exchange = asyncio.create_task(proc.communicate(code.encode()))
+        try:
+            out, _ = await asyncio.wait_for(asyncio.shield(exchange), timeout_s)
         except TimeoutError:
-            os.killpg(proc.pid, signal.SIGKILL)
-            await proc.wait()
+            await stop_python(proc, exchange)
             raise TimeoutError(f"timed out after {timeout_s:g}s") from None  # run_tool turns it into "Error: ..."
+        except asyncio.CancelledError:
+            await stop_python(proc, exchange)
+            raise
 
     text = out.decode(errors="replace")
     if len(text) > max_output_chars:
         text = text[:max_output_chars] + f"\n[truncated: output was {len(text)} chars]"
     return text
+
+
+async def stop_python(proc, exchange=None):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    await (proc.communicate() if exchange is None else exchange)
 
 
 def make_python_tool(cfg: ToolsConfig) -> Tool:

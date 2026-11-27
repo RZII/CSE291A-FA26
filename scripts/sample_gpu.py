@@ -18,6 +18,7 @@ Runs until SIGTERM / SIGINT, or until nvidia-smi fails.
 
 import argparse
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -30,10 +31,10 @@ def query(*args: str) -> list[list[str]]:
     return [[x.strip() for x in line.split(",")] for line in out.strip().splitlines() if line.strip()]
 
 
-def sample(pid: int) -> dict:
+def sample(pid: int, timestamp=time.time) -> dict:
     used, total, util = query("--query-gpu=memory.used,memory.total,utilization.gpu")[0]
     apps = {int(p): float(m) for p, m in query("--query-compute-apps=pid,used_memory")}
-    return {"ts": time.time(), "gpu_mem_used_mb": float(used), "gpu_mem_total_mb": float(total),
+    return {"ts": timestamp(), "gpu_mem_used_mb": float(used), "gpu_mem_total_mb": float(total),
             "gpu_util": float(util), "proc_gpu_mem_mb": apps.get(pid)}
 
 
@@ -43,6 +44,9 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--interval", type=float, default=0.5)
     args = p.parse_args()
+    timestamp = time.time
+    if "CSE291_PHASE2_CLOCK_ANCHOR" in os.environ:
+        from agent.phase2_clock import timestamp
 
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     with open(args.out, "a", encoding="utf-8") as f:
@@ -50,7 +54,7 @@ def main():
             while True:
                 t0 = time.monotonic()
                 try:
-                    row = sample(args.pid)
+                    row = sample(args.pid, timestamp)
                 except (subprocess.CalledProcessError, FileNotFoundError):
                     return  # no NVIDIA driver / GPU
                 f.write(json.dumps(row) + "\n")

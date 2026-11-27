@@ -17,11 +17,11 @@ SSE stream as observed on llama.cpp b11540 (stream_options.include_usage on):
 import asyncio
 import json
 import sys
-import time
 from dataclasses import asdict, dataclass
 
 import httpx
 
+from agent.phase2_clock import timestamp
 from agent.config import LLMConfig, load_config
 
 CONTEXT_FULL = "Context size has been exceeded"  # llama.cpp's in-stream error when the KV pool runs out
@@ -56,7 +56,7 @@ class ChatResult:
     finish_reason: str  # "stop" | "tool_calls" | "length"
     timings: dict  # llama.cpp timings, raw (cache_n, prompt_n, predicted_n, ...)
     usage: dict  # OpenAI usage, raw
-    t_send: float  # all t_* are time.time(), so they line up with other processes' logs
+    t_send: float  # Unix timestamp in the run's time base, shared with the scheduler
     t_first_chunk: float  # first SSE chunk (role-only) = server produced its 1st token
     t_first_delta: float | None  # first non-empty content / reasoning / tool_call fragment
     t_end: float  # [DONE] received
@@ -72,6 +72,18 @@ class LLMClient:
 
     async def aclose(self):
         await self.http.aclose()
+
+    async def count_input_tokens(self, runtime_url: str, messages: list[dict], tools: list[dict]) -> int:
+        """Count the exact generation prompt with the pinned runtime's chat parser."""
+        response = await self.http.post(
+            f"{runtime_url.rstrip('/')}/v1/chat/completions/input_tokens",
+            json=self.build_body(messages, tools), timeout=2.0,
+        )
+        response.raise_for_status()
+        count = response.json()["input_tokens"]
+        if type(count) is not int or count < 0:
+            raise ValueError("runtime returned invalid input_tokens")
+        return count
 
     def build_body(self, messages: list[dict], tools: list[dict] | None = None) -> dict:
         body = {
@@ -97,7 +109,7 @@ class LLMClient:
         t_first_chunk = t_first_delta = None
         done = False
 
-        t_send = time.time()
+        t_send = timestamp()
         async with self.http.stream("POST", "/v1/chat/completions", json=body, headers=headers) as resp:
             if resp.status_code != 200:
                 await resp.aread()
@@ -106,7 +118,7 @@ class LLMClient:
             async for line in resp.aiter_lines():
                 if not line.startswith("data: "):
                     continue  # blank separator lines
-                now = time.time()
+                now = timestamp()
                 if t_first_chunk is None:
                     t_first_chunk = now
                 data = line.removeprefix("data: ")
@@ -142,7 +154,7 @@ class LLMClient:
                         t_first_delta = now
                     if choice.get("finish_reason"):
                         finish_reason = choice["finish_reason"]
-        t_end = time.time()
+        t_end = timestamp()
         if not done:  # e.g. a proxy in between timed out mid-answer: never treat half an answer as final
             raise LLMError("stream ended before [DONE]")
 
