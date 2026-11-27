@@ -194,3 +194,41 @@ def test_phase2_timestamp_survives_wall_clock_correction(monkeypatch):
         assert phase2_clock.time.time() == expected_wall
         observed.append(timestamp())
     assert observed == pytest.approx([900.0, 900.1, 900.2])
+
+
+def test_resume_refuses_a_different_final_freeze_without_reclassifying_evidence(tmp_path, monkeypatch):
+    from scripts import phase2_metrics
+
+    job = {"job_id": "frozen-job"}
+    attempt = tmp_path / "runs" / job["job_id"] / "attempt-0"
+    attempt.mkdir(parents=True)
+    status = {"state": "completed"}
+    write_json(attempt / "status.json", status)
+    write_json(attempt / "effective.json",
+               {"matrix_sha256": "abc", "job_id": job["job_id"], "freeze_sha256": "old-freeze"})
+    monkeypatch.setattr(phase2_metrics, "analyze_run", lambda _: {"audit": {"valid": True}})
+    with pytest.raises(Blocked, match="different freeze"):
+        current_attempt(tmp_path, job, "abc", "new-freeze")
+    assert current_attempt(tmp_path, job, "abc", "old-freeze") == attempt
+    assert json.loads((attempt / "status.json").read_text()) == status
+
+
+def test_aws_pilot_replays_identical_known_tasks_and_preserves_runtime_resources():
+    design = make_design(ROOT / "experiments/phase2_role_d_aws_smoke.toml", "pilot")
+    assert design["mode"] == "gpu"
+    assert design["partition"] == "historical-development"
+    assert (design["resource"]["ctx"], design["resource"]["np"], design["resource"]["cache_ram"]) == (65536, 8, 8192)
+    jobs = {row["job_id"]: row for row in design["jobs"]}
+    fifo = jobs["mixed-queued-r0--fifo-k2"]
+    kv = jobs["mixed-queued-r0--kv-k2-b65536-m256-h900"]
+    assert fifo["trace"] == kv["trace"]
+    assert len(design["traces"][fifo["trace"]]["tasks"]) == 3
+
+
+def test_runtime_version_validation_checks_repository_commit_token():
+    from scripts.phase2_runtime import matches_runtime_commit
+
+    pinned = "620d2225c" + "1" * 31
+    assert matches_runtime_commit("version: 0.7.0-dev (build 11669, commit 620d2225c)", pinned)
+    assert matches_runtime_commit("build 11669, commit 620d222", pinned)
+    assert not matches_runtime_commit("commit 620d2225d; expected 620d2225c", pinned)

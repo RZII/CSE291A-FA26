@@ -49,7 +49,7 @@ def status_for(attempt: Path) -> dict:
         return {"state": "invalid", "error": str(error)}
 
 
-def current_attempt(output: Path, job: dict, sha: str) -> Path | None:
+def current_attempt(output: Path, job: dict, sha: str, freeze_sha: str | None = None) -> Path | None:
     from scripts.phase2_metrics import analyze_run
 
     attempts = attempt_dirs(output, job["job_id"])
@@ -63,8 +63,12 @@ def current_attempt(output: Path, job: dict, sha: str) -> Path | None:
             audit = analyze_run(attempt)["audit"]
             if (effective.get("matrix_sha256") == sha and effective.get("job_id") == job["job_id"]
                     and audit["valid"]):
+                if effective.get("freeze_sha256") != freeze_sha:
+                    raise Blocked("completed attempt uses a different freeze record; reuse that record or a new output directory")
                 return attempt
             error = "; ".join(str(e) for e in audit["errors"]) or "saved attempt has wrong plan or job ID"
+        except Blocked:
+            raise
         except (OSError, ValueError, KeyError) as exc:
             error = str(exc)
         write_json(attempt / "status.json", old | {"state": "invalid", "error": error})
@@ -231,7 +235,7 @@ def run(args, design: dict, sha: str) -> int:
             if (status := status_for(attempt)).get("started_at") is not None
         )
         for job in jobs:
-            if current_attempt(output, job, sha):
+            if current_attempt(output, job, sha, freeze_sha):
                 print(f"{job['job_id']} verified and skipped", flush=True)
                 continue
             if approve:

@@ -247,11 +247,11 @@ def run_one(run_dir: Path, run: dict, tasks: list[str], args, *, phase2: dict | 
             if phase2["mode"] == "gpu":
                 if info["model_sha256"] != phase2["pins"]["model_sha256"]:
                     raise ValueError("loaded model SHA256 differs from matrix")
-                if phase2["pins"]["llama_commit"][:9] not in info["llama_version"]:
+                from scripts.phase2_runtime import matches_runtime_commit, verify_runtime_log
+                if not matches_runtime_commit(info["llama_version"], phase2["pins"]["llama_commit"]):
                     raise ValueError("loaded runtime commit differs from matrix")
                 # /props n_ctx may mean per-slot context. Startup log records the shared allocator.
                 startup = (run_dir / "llama.log").read_text(errors="replace")
-                from scripts.phase2_runtime import verify_runtime_log
                 info["runtime_verified"] = verify_runtime_log(startup, p)
 
         logs.append(open(run_dir / "scheduler.out", "w"))

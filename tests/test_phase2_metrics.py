@@ -53,6 +53,7 @@ def test_manual_terminal_makespan_waiting_k_and_missing_counts(run_dir):
     summary = analyze_run(run_dir)
     assert summary["audit"]["valid"], summary["audit"]["errors"]
     assert summary["throughput"]["makespan_s"] == 5.0
+    assert summary["throughput"]["answered_per_s"] == 0.2
     assert summary["throughput"]["correct_per_s"] == 0.2
     assert summary["tasks"]["all"]["counts"]["offered"] == 2
     assert summary["tasks"]["all"]["counts"]["timeout"] == 1
@@ -75,6 +76,7 @@ def test_missing_terminal_never_produces_rate_or_valid_comparison(run_dir):
     summary = analyze_run(run_dir)
     assert not summary["audit"]["valid"]
     assert summary["tasks"]["all"]["counts"]["missing_terminal"] == 1
+    assert summary["throughput"]["answered_per_s"] is None
     assert summary["throughput"]["correct_per_s"] is None
     assert not compare_runs([run_dir])["valid"]
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import math
 import platform
 import re
 import subprocess
@@ -24,6 +25,12 @@ def command(*args) -> str:
 
 def read_pin(root: Path, pins: dict, name: str) -> Path:
     return checked_file(root, pins.get(name), f"pinned {name}")
+
+
+def matches_runtime_commit(version: str, commit: str) -> bool:
+    # llama.cpp reports an abbreviated Git object ID in --version.
+    found = re.search(r"\bcommit\s+([0-9a-f]{7,40})\b", version)
+    return found is not None and commit.startswith(found[1])
 
 
 def gpu_environment(design: dict, spec_root: Path, server: Path | None, model: Path | None) -> dict:
@@ -67,7 +74,7 @@ def gpu_environment(design: dict, spec_root: Path, server: Path | None, model: P
     for reference in pins["runtime_artifacts"]:
         read_pin(spec_root, {"library": reference}, "library")
     version = command(str(server), "--version")
-    if not any(pins["llama_commit"][:n] in version for n in (7, 8, 9)):
+    if not matches_runtime_commit(version, pins["llama_commit"]):
         raise Blocked("llama-server version differs from the pinned commit")
     # The operator supplies the AMI/image identifier from their approved environment.
     return {"gpu": [item.strip() for item in gpu], "machine_class": machine, "image_id_recorded": pins["image_id"],

@@ -771,6 +771,7 @@ def analyze_run(run_dir):
         "tasks": task_groups,
         "throughput": {"makespan_s": makespan, "first_planned_arrival_s": first, "last_terminal_s": last,
                        "common_cutoff_s": cutoff,
+                       "answered_per_s": counts["answered"] / makespan if makespan else None,
                        "correct_per_s": counts["correct"] / makespan if makespan else None,
                        "completed_per_s": counts["completed"] / makespan if makespan else None,
                        "fixed_horizon_s": fixed_horizon,
