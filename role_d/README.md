@@ -4,6 +4,7 @@
 
 | 内容 | 入口 |
 |---|---|
+| D Version 1 组会材料 | [英文综述](v1_team_review.md) · [中文代码讲解](v1_explanation_zh.md) · [中文汇报稿](v1_talk_zh.md) |
 | Git 基点、已有功能、口径冲突 | [仓库审计](audit.md) |
 | 真实 Phase 1、早期 Mac、旧 KV 准入 | [历史证据复核](phase1_review.md) · [逐轮数据](historical/runs.csv) · [历史图 PDF](historical/phase1_aws.pdf) |
 | 开放环与轨迹 | [运行器](../agent/open_loop.py) · [轨迹格式](../agent/arrival_trace.py) |
@@ -12,6 +13,7 @@
 | AWS 与团队交接 | [AWS 命令及分阶段预算](aws.md) · [可发团队群的说明](handoff.md) |
 | 实验配置 | [本地测试夹具](../experiments/phase2_role_d_smoke.toml) · [GPU 三题试点](../experiments/phase2_role_d_aws_smoke.toml) · [候选批次](../experiments/phase2_role_d_pilot.toml) |
 | 审计、统计、调参辅助 | [重算指标](../scripts/phase2_metrics.py) · [开发集选择规则](../scripts/phase2_selection.py) · [图表](../scripts/phase2_plot.py) |
+| 真实 GPU 试点 | [三题配对、实测与验收](validation/aws-pilot-20261127.md) |
 | 本地联调 | [验收数据](validation/fixture-checks.json) · [TEST FIXTURE 时序示例](validation/fixture-k-timeline.pdf) |
 | 英文报告 | [编译与数据导入](report/README.md) · [PDF 草稿](report/draft.pdf) |
 
