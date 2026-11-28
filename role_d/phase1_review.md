@@ -1,12 +1,28 @@
 # Phase 1 与已发布 KV admission 验证
 
-重算入口 `python -m scripts.phase2_history --plot` 只读访问原始运行与 Git 历史，生成 [195 轮原始日志索引及逐轮统计](historical/runs.csv)、[65 个条件的均值、样本标准差与合计](historical/conditions.csv)、[34 个早期 Mac 条件](historical/mac_conditions.csv) 和 [历史 AWS 图](historical/phase1_aws.pdf)。AWS 行附原目录或归档成员路径。Phase 1 正式结果有 129 轮短任务实验和 39 轮 LongQA；10 月 30 日的验证归档另有 9 轮代表条件、9 轮闭环开发选择和 9 轮闭环旧留出对照。每个 AWS 运行核对计划数、唯一 `task_start` 与唯一 `task_end`、相同任务集合、非负时长和 runner 退出码。 [正式 Phase 1 报告](../phase1/report.md) [验证报告](../docs/aws_validation_results.md)
+重算入口 `python -m scripts.phase2_history --plot` 只读访问原始运行与 Git 历史，生成 [195 轮原始日志索引及逐轮统计](historical/runs.csv)、[65 个条件的均值、样本标准差与合计](historical/conditions.csv)、[34 个早期 Mac 条件](historical/mac_conditions.csv) 和 [历史 AWS 图](historical/phase1_aws.pdf)。AWS 行附原目录或归档成员路径。Phase 1 正式结果有 129 轮短任务实验和 39 轮 LongQA；10 月 30 日的验证归档另有 9 轮代表条件、9 轮闭环开发选择和 9 轮闭环旧留出对照。每个 AWS 运行核对计划数、唯一 `task_start` 与唯一 `task_end`、相同任务集合、非负时长和 runner 退出码。 [仓库分析](../phase1/report.md) [验证报告](../docs/aws_validation_results.md)
 
-历史闭环时长从 `task_start` 计算。下文答出吞吐分母为首个任务实际开始至最后任务终态，验证报告的答对吞吐另明确列出以 runner wall time 为分母的值。各条件的 p50/p95 先逐轮线性插值，再平均。重复使用同一批题有助于配对比较，独立题目数仍为 10 或 20。
+正式 Phase 1 的主指标是 answered-task throughput。Phase 2 的主指标是 correct-task throughput，开环 makespan 从首个预定到达开始。历史闭环时长从 `task_start` 计算。下文答出吞吐分母为首个任务实际开始至最后任务终态，验证报告的答对吞吐另明确列出以 runner wall time 为分母的值。各条件的 p50/p95 先逐轮线性插值，再平均。重复使用同一批题有助于配对比较，独立题目数仍为 10 或 20。
+
+
+## 正式报告与历史索引的边界
+
+| 记录 | 轮数 | 任务执行 |
+|---|---:|---:|
+| 正式 Phase 1 短任务，43 条件 × 3 | 129 | 2,580 |
+| 正式 Phase 1 LongQA，13 条件 × 3 | 39 | 780 |
+| 10 月 30 日代表条件复现 | 9 | 180 |
+| 旧闭环 LongQA 固定 K 开发选择 | 9 | 90 |
+| 旧闭环 LongQA 留出对照，含 request KV admission | 9 | 180 |
+| 历史 AWS agent 日志索引 | **195** | **3,810** |
+
+正式 Phase 1 合计 **168 轮、3,360 次执行**。PDF §2 与附录 B 的另 **54 个传输微基准案例**在单独的 results.jsonl，未计入 agent 轮数。旧固定 K 选择是 FIFO 三个 K 的闭环选点。旧留出 9 轮中有 3 轮运行请求级 KV admission。各次代表条件复现是单独执行的同类条件。阶段复核使用 PDF SHA-256 `bcd064a34cc849747067fab1eae2be0507cfb187f40d9887254c859cd6bf5aff`。 [逐轮索引](historical/runs.csv) [原传输数据](../phase1/data/bench_transfer/results.jsonl)
+
+Figure 1 左侧以短/混合回复的不同预算展示作答吞吐，右侧以 16 个闭环 LongQA agent 展示未作答比例。Table 1 对照 LongQA 保留策略，Table 2 给出阶段里程碑，Table 3 指向可复现工件，Table 4 描述任务和 token 规模，Table 5 区分静态 CPU placement 与单槽保存/加载测量。PDF 摘要对驱逐使用了较强的因果表述，解释采用 §6 的证据边界。长 prefill、较低的复用和排队共同出现，实验没有单独隔离驱逐。日志中的 context overflow 表示上下文或 KV 分配失败，不足以认定物理 GPU OOM。PDF 的手动 tiering、slot save/restore 和主动搬运属于历史候选。当前设计由最新 Phase 2 计划确定。
 
 ## 正式 AWS Phase 1
 
-历史硬件为 `g6.2xlarge`/NVIDIA L4，模型 Qwen3-4B-Instruct-2507 Q8_0，llama.cpp build 11669 (`620d2225c`)，temperature 0。模型 SHA256 为 `260b5b5b6ad73e44df81a43ea1f5c11c37007b6bac18eb3cd2016e8667c19662`。短题为已用过的 10 GSM8K + 10 HotpotQA，长题为已用过的 20 LongQA。 [Phase 1 矩阵和原始目录说明](../phase1/README.md)
+历史硬件为 `g6.2xlarge`/NVIDIA L4，模型 Qwen3-4B-Instruct-2507 Q8_0，llama.cpp build 11669 (`620d2225c`)，temperature 0、模型 seed 0、单请求上限 1,024 tokens。模型 SHA256 为 `260b5b5b6ad73e44df81a43ea1f5c11c37007b6bac18eb3cd2016e8667c19662`。短题为已用过的 10 GSM8K + 10 HotpotQA，长题为已用过的 20 LongQA。 [Phase 1 矩阵和原始目录说明](../phase1/README.md)
 
 ### 短题并发、工具等待与混合回复
 

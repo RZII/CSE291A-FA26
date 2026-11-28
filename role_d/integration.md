@@ -67,3 +67,19 @@ uv run pytest -q tests/test_phase2_open_loop.py tests/test_phase2_experiment.py 
 uv run python -m scripts.phase2_selection baselines --development work/phase2-development --output work/fifo-kv-selection.json
 uv run python -m scripts.phase2_selection tuning --development work/phase2-development --tuning work/phase2-tuning --output work/agentgate-tuning-evidence.json
 ```
+
+## 在正式开发数据上执行
+
+先按 [AWS 准备](aws.md) 生成带 C 开发清单和来源审计引用的 spec。D 执行开发矩阵并交付 `phase2_selection baselines` 的输出及原始结果。C 的 tuning spec 保留开发的混合 light/queued 两档及其种子、重复、任务数和间隔，使用同一数据、模型、运行时和资源，添加 A/B 的生产组件与 `selections.baseline`。先生成计划并以 `phase2_aws_prepare record-approval` 记录已取得的同阶段授权，再运行：
+
+```bash
+uv run python -m scripts.phase2_experiment plan --stage tuning \
+  --spec "$TUNING_SPEC" --plan work/tuning-plan.json
+uv run python -m scripts.phase2_experiment run --stage tuning \
+  --spec "$TUNING_SPEC" --plan work/tuning-plan.json --out "$TUNING_OUT" \
+  --approval "$TUNING_APPROVAL" --llama-server "$SERVER" --model-file "$MODEL" --resume
+uv run python -m scripts.phase2_selection tuning --development "$DEVELOPMENT_OUT" \
+  --tuning "$TUNING_OUT" --output work/agentgate-tuning-evidence.json
+```
+
+C 将合格配置按上文冻结为 `selections.agentgate`，提交证据引用、正式测试清单和原因。最终 run 的 `--freeze` 绑定完整计划 SHA，恢复用同一冻结文件。团队群摘要见 [交接说明](handoff.md)。

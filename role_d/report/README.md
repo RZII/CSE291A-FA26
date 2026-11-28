@@ -1,6 +1,6 @@
 # 英文报告整合
 
-[当前 PDF 草稿](draft.pdf) 将正式 Phase 1、此前 AWS 复现和当前开放环评估方法纳入一个版式。报告里的历史数字可追到 [历史复核](../phase1_review.md) 和 [逐轮 CSV](../historical/runs.csv)。新四组结果留待正式 GPU 测量。
+[当前 PDF 草稿](draft.pdf) 将正式 Phase 1、此前 AWS 复现和当前开放环评估方法纳入一个版式。本轮已核对团队的 内部正式 Phase 1 Report 正文、图表和附录。草稿为 Letter、四页双栏正文、一页参考文献。报告里的历史数字可追到 [历史复核](../phase1_review.md) 和 [逐轮 CSV](../historical/runs.csv)。新四组结果留待正式 GPU 测量。
 
 ## 复现当前 PDF
 

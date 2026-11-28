@@ -9,7 +9,8 @@
 | 开放环与轨迹 | [运行器](../agent/open_loop.py) · [轨迹格式](../agent/arrival_trace.py) |
 | 请求准入与反馈接入 | [调度器](../scheduler.py) · [A/B/C 接入文档](integration.md) |
 | 运行、恢复、预算、GPU 前置检查 | [实验协议与命令](experiment_protocol.md) · [实验 CLI](../scripts/phase2_experiment.py) |
-| 实验配置 | [本地测试夹具](../experiments/phase2_role_d_smoke.toml) · [GPU 试点候选](../experiments/phase2_role_d_pilot.toml) |
+| AWS 与团队交接 | [AWS 命令及分阶段预算](aws.md) · [可发团队群的说明](handoff.md) |
+| 实验配置 | [本地测试夹具](../experiments/phase2_role_d_smoke.toml) · [GPU 三题试点](../experiments/phase2_role_d_aws_smoke.toml) · [候选批次](../experiments/phase2_role_d_pilot.toml) |
 | 审计、统计、调参辅助 | [重算指标](../scripts/phase2_metrics.py) · [开发集选择规则](../scripts/phase2_selection.py) · [图表](../scripts/phase2_plot.py) |
 | 本地联调 | [验收数据](validation/fixture-checks.json) · [TEST FIXTURE 时序示例](validation/fixture-k-timeline.pdf) |
 | 英文报告 | [编译与数据导入](report/README.md) · [PDF 草稿](report/draft.pdf) |
