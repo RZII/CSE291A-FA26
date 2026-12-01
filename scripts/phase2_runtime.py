@@ -104,7 +104,7 @@ def component_refs(design: dict, spec_root: Path, groups: set[str]) -> dict:
     required = []
     if groups & {"working-set", "agentgate"}:
         required.append(("task_gate", "A task working-set gate"))
-    if "agentgate" in groups:
+    if groups & {"agentgate", "adaptive-k"}:
         required.append(("adaptive_k", "B Adaptive K"))
     components = {}
     for key, label in required:

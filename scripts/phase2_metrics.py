@@ -262,7 +262,8 @@ def verify_runtime_and_scoring(run_dir, effective, trace, tasks, errors):
         for key in ("k", "policy"):
             if params.get(key) != effective.get(key):
                 errors.append(f"experiment.json: scheduler {key} differs from effective policy")
-        if ("--adaptive-k" in (experiment.get("scheduler_cmd") or [])) != (effective.get("group") == "agentgate"):
+        if ("--adaptive-k" in (experiment.get("scheduler_cmd") or [])) != (
+                effective.get("group") in {"agentgate", "adaptive-k"}):
             errors.append("experiment.json: adaptive request controller differs from effective group")
         for key, value in mapping(effective.get("parameters")).items():
             if params.get(key) != value:
@@ -611,6 +612,13 @@ def make_timeline(lifecycle, events, tasks, scheduler, effective, wall_zero):
                          "working_set_tokens": aggregate, "task_working_set_tokens": per_task,
                          "decision_reason": event.get("reason")})
     for request in scheduler:
+        signal = mapping(request.get("policy_overflow_signal"))
+        signal_feedback = mapping(signal.get("feedback"))
+        signal_decision = mapping(signal.get("decision"))
+        if number(signal_feedback.get("ts")) and number(wall_zero):
+            rows.append({"elapsed_s": signal_feedback["ts"] - wall_zero, "event": "context_overflow_signal",
+                         "request_id": request.get("request_id"), "k_current": signal_decision.get("k_current"),
+                         "decision_reason": signal_decision.get("reason"), "feedback_window_valid": None})
         reason = request.get("policy_adjustment_reason")
         window = request.get("policy_feedback_window_valid")
         k = request.get("policy_k_current", request.get("k_current"))
@@ -630,6 +638,9 @@ def policy_metrics(scheduler, requests, timeline, effective, events):
                      if type(row.get("policy_feedback_window_valid")) is bool]
     adjustment_values = [row["policy_adjustment_reason"] for row in scheduler
                          if isinstance(row.get("policy_adjustment_reason"), str)]
+    adjustment_values += [signal["decision"]["reason"] for row in scheduler
+                          if (signal := mapping(row.get("policy_overflow_signal")))
+                          and isinstance(mapping(signal.get("decision")).get("reason"), str)]
     overflow_ids = {row["request_id"] for row in scheduler if row.get("policy_context_overflow") is True
                     and isinstance(row.get("request_id"), str)}
     overflow_ids.update(row["request_id"] for row in requests if row["kind"] == "context_overflow")
@@ -646,7 +657,9 @@ def policy_metrics(scheduler, requests, timeline, effective, events):
         "request_estimation_ms": distribution(row["policy_estimate_ms"] for row in requests),
         "request_admission_wait_ms": distribution(row["policy_wait_ms"] for row in requests),
         "request_decision_ms": distribution(row["policy_decision_ms"] for row in requests),
-        "feedback_overhead_ms": distribution(row.get("policy_feedback_ms") for row in scheduler),
+        "feedback_overhead_ms": distribution(
+            [row.get("policy_feedback_ms") for row in scheduler]
+            + [mapping(row.get("policy_overflow_signal")).get("duration_ms") for row in scheduler]),
         "task_gate_overhead_ms": distribution(state_overheads),
         "runner_token_count_ms": distribution(row["count_input_ms"] for row in requests),
         "unfinished_agents_peak": max((r["unfinished_agents"] for r in timeline if "unfinished_agents" in r), default=None),

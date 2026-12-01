@@ -17,6 +17,7 @@ HISTORICAL_DEV = dict(zip(KINDS, (10, 10, 20)))
 GROUPS = {
     "fifo": ("fifo", False, False),
     "kv": ("kv-admission", False, False),
+    "adaptive-k": ("kv-admission", False, True),
     "working-set": ("kv-admission", True, False),
     "agentgate": ("kv-admission", True, True),
 }
@@ -123,6 +124,13 @@ def profiles_for(stage: str, spec: dict, root: Path) -> list[dict]:
                   kv_budget=b, kv_margin_tokens=m, kv_headroom=h)
           for k, b, m, h in itertools.product((1, 2, 4), spec.get("kv_budgets", [spec["resource"]["ctx"]]),
                                              spec.get("kv_margins", [256]), spec.get("kv_headrooms", [0.9]))]
+    if spec.get("part_b_pilot"):
+        if stage != "pilot":
+            raise Blocked("part_b_pilot is an engineering pilot, not a tuning or final matrix")
+        settings = {"kv_budget": spec["resource"]["ctx"], "kv_margin_tokens": 256, "kv_headroom": 0.9}
+        return [profile("fixed-k2", "kv", 2, **settings),
+                profile("adaptive-k", "adaptive-k", 2, **settings, reuse_low=0.4, reuse_high=0.7,
+                        min_k=1, max_k=4, window_requests=20)]
     if stage == "smoke" and spec.get("test_adapters") is True:
         request_settings = kv[0]["parameters"]
         return fifo + kv + [
@@ -224,7 +232,10 @@ def make_design(path: Path, stage: str) -> dict:
     catalog = task_catalog()
     split = spec.get("split", {})
     if stage in {"smoke", "pilot"}:
-        pool_ids = {task_id for task_id, t in catalog.items() if t["index"] < HISTORICAL_DEV[t["type"]]}
+        # B's engineering pilot uses the same first-ten-per-type allowlist as
+        # its historical growth table. It does not define C's formal split.
+        pool_ids = {task_id for task_id, t in catalog.items()
+                    if t["index"] < (10 if spec.get("part_b_pilot") else HISTORICAL_DEV[t["type"]])}
         partition = "historical-development"
     else:
         dev, test = manifests(root, split, need_test=stage == "final")
