@@ -11,7 +11,8 @@ from scripts.phase2_metrics import export_comparison, number
 COLOURS = ("#245a81", "#a04d26", "#14776f", "#68428a", "#927009", "#514b43")
 MARKERS = ("o", "s", "^", "D", "v", "P")
 HATCHES = ("", "///", "...", "\\\\", "xx", "--", "++")
-GROUPS = {"fifo": "FIFO", "kv": "Request KV", "working-set": "Task + request", "agentgate": "AgentGate",
+GROUPS = {"fifo": "FIFO", "kv": "Request KV", "adaptive-k": "Adaptive + request",
+          "working-set": "Task + request", "agentgate": "AgentGate",
           1: "FIFO", 2: "Request KV", 3: "Task + request", 4: "AgentGate", 5: "Adaptive + request"}
 
 
@@ -163,7 +164,8 @@ def timeline(plt, summary, metrics, title):
         for time_s, value, reason, window in observed:
             if window is True:
                 ax.plot(time_s, value, marker="|", markersize=7, color="#222222", lw=0)
-            if reason and ylabel == "Model-request K":
+            if (reason and ylabel == "Model-request K"
+                    and str(reason).startswith(("increase_", "decrease_", "fixture_increase"))):
                 ax.annotate(str(reason).replace("_", " "), (time_s, value), xytext=(2, 4),
                             textcoords="offset points", fontsize=5.5, rotation=25)
         ax.set_ylabel(ylabel)
