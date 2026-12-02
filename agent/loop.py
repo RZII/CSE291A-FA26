@@ -17,6 +17,7 @@ text goes back to the model as the tool message, and the loop continues.
 import asyncio
 import json
 import sys
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 import httpx
@@ -70,6 +71,7 @@ async def run_agent(
     client: LLMClient,
     max_steps: int,
     tracer: Tracer = NO_TRACE,
+    before_request: Callable[[list[dict], list[dict]], Awaitable[None]] | None = None,
 ) -> AgentResult:
     messages = []
     if system_prompt:
@@ -80,6 +82,8 @@ async def run_agent(
     step_results = []
 
     for step in range(1, max_steps + 1):
+        if before_request is not None:
+            await before_request(messages, schemas)
         request_id, headers = tracer.new_request(step)
         tracer.emit("request_sent", step, request_id=request_id)
         try:
