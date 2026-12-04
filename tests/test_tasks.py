@@ -15,8 +15,8 @@ from agent.tasks import (
 def test_task_files():
     for kind in ("gsm8k", "hotpotqa"):
         tasks = load_tasks(kind)
-        assert len(tasks) == 50
-        assert len({t["id"] for t in tasks}) == 50
+        assert len(tasks) == 70  # 50 original + 20 Phase 2 held-out (scripts/build_tasks.py)
+        assert len({t["id"] for t in tasks}) == 70
         assert all(t["type"] == kind and t["question"] and t["answer"] for t in tasks)
 
 

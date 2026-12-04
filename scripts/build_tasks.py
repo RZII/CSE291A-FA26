@@ -15,6 +15,12 @@ N questions per dataset with a fixed seed, and writes:
                                subset (each question comes with its own ~10K-word document of Wikipedia
                                passages), documents of >= 8000 words only, passage order shuffled
                                (seeded), split into pages of ~1000 words
+
+Phase 2 held-out short tasks: gsm8k_50 and hotpotqa_50 get TEST_EXTRA fresh questions appended (indices
+50-69; the first 50 rows are unchanged). All 50 original short tasks were already run in Phase 1, so the
+Phase 2 test set needs questions nobody has seen. New HotpotQA questions avoid every Wikipedia title an
+existing task uses (HotpotQA supporting titles, LongQA document passages), and their paragraphs join the
+shared corpus so the search tool can find them. The file names keep "_50" because the loaders expect them.
 """
 
 import io
@@ -31,6 +37,8 @@ import pyarrow.parquet as pq
 N = 50
 SEED = 0
 EXTRA_DISTRACTOR_QUESTIONS = 950
+TEST_EXTRA = 20  # Phase 2 held-out short tasks per type, appended after the original N
+TEST_SEED = 2  # SEED samples the original N, SEED + 1 the distractor questions
 GSM8K_URL = (
     "https://raw.githubusercontent.com/openai/grade-school-math/"
     "3101c7d5072418e28b9008a6636bde82a006892c/grade_school_math/data/test.jsonl"
@@ -75,8 +83,12 @@ def write_jsonl(path: Path, rows: list[dict]):
 
 def build_gsm8k():
     rows = [json.loads(line) for line in open(download(GSM8K_URL))]
+    first = sample_indices(len(rows))
+    taken = set(first)
+    rest = [i for i in range(len(rows)) if i not in taken]
+    held_out = sorted(random.Random(TEST_SEED).sample(rest, TEST_EXTRA))
     tasks = []
-    for i in sample_indices(len(rows)):
+    for i in first + held_out:
         answer = rows[i]["answer"].split("####")[-1].strip().replace(",", "")
         tasks.append({"id": f"gsm8k-test-{i:04d}", "type": "gsm8k", "question": rows[i]["question"], "answer": answer})
     write_jsonl(DATA / f"gsm8k_{N}.jsonl", tasks)
@@ -93,11 +105,38 @@ def add_paragraphs(row: dict, corpus: list[dict], seen: dict):
         corpus.append({"title": title, "text": text})
 
 
+def longqa_titles() -> set[str]:
+    """Wikipedia titles of every passage in the committed LongQA documents."""
+    titles = set()
+    for line in open(DATA / f"longqa_{N}.jsonl"):
+        document = "\n".join(json.loads(line)["pages"])
+        titles.update(m.strip() for m in re.findall(r"Passage \d+:\n([^\n]+)", document))
+    return titles
+
+
+def sample_held_out(rows: list[dict], excluded: set[int], used_titles: set[str]) -> list[int]:
+    """TEST_EXTRA questions in seeded random order, skipping any whose supporting titles are already used."""
+    candidates = [i for i in range(len(rows)) if i not in excluded]
+    random.Random(TEST_SEED).shuffle(candidates)
+    picked = []
+    for i in candidates:
+        if used_titles.isdisjoint(rows[i]["supporting_facts"]["title"]):
+            picked.append(i)
+            if len(picked) == TEST_EXTRA:
+                return sorted(picked)
+    raise RuntimeError("not enough source-disjoint HotpotQA questions")
+
+
 def build_hotpotqa():
     rows = pq.read_table(download(HOTPOT_URL)).to_pylist()
     tasks, corpus, seen = [], [], {}
     sampled = sample_indices(len(rows))
-    for i in sampled:
+    sampled_set = set(sampled)
+    others = [i for i in range(len(rows)) if i not in sampled_set]
+    distractors = sorted(random.Random(SEED + 1).sample(others, EXTRA_DISTRACTOR_QUESTIONS))
+    used = {t for i in sampled for t in rows[i]["supporting_facts"]["title"]} | longqa_titles()
+    held_out = sample_held_out(rows, sampled_set | set(distractors), used)
+    for i in sampled + held_out:
         r = rows[i]
         tasks.append({
             "id": f"hotpotqa-{r['id']}",
@@ -111,9 +150,7 @@ def build_hotpotqa():
     write_jsonl(DATA / f"hotpotqa_{N}.jsonl", tasks)
     write_jsonl(DATA / "hotpotqa_corpus.jsonl", corpus)
 
-    sampled_set = set(sampled)
-    others = [i for i in range(len(rows)) if i not in sampled_set]
-    for i in sorted(random.Random(SEED + 1).sample(others, EXTRA_DISTRACTOR_QUESTIONS)):
+    for i in distractors:
         add_paragraphs(rows[i], corpus, seen)
     write_jsonl(DATA / f"hotpotqa_corpus_plus{EXTRA_DISTRACTOR_QUESTIONS}.jsonl", corpus)
 
