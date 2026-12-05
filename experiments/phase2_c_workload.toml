@@ -1,0 +1,64 @@
+# Phase 2 development workload, frozen by C at the team plan sizes (§3.3, §6.2).
+# D's fixed-K baseline (development stage) and C's AgentGate tuning must replay the same mixed traces:
+# phase2_selection refuses tuning evidence whose effective workload differs from the development replay.
+#   development stage: this file + [split].
+#   tuning stage:      this file without the four short/long scenarios. Keep seed, order_seed, repeats and the
+#                      KV grid unchanged (the traces and D's KV choice depend on them), then add [split],
+#                      [selections], [components] and pins. tests/test_phase2_c_tuning.py checks the replay.
+# The final test stage adds mixed-high with the same 5 + 5 + 10 counts.
+#
+# Seeds, repeats and the request-KV grid are D's pilot values (phase2_role_d_pilot.toml). Only the task counts
+# change. Intervals are D's candidates and are recalibrated on D's representative run before the team freeze:
+# more tasks at the same interval keep the arrival rate but lengthen the overload burst in the queued condition.
+#
+# Keep this file a template without [split]/pins: D's `phase2_aws_prepare prepare --base` refuses a base that
+# has them, and adds [split] itself from the approved role_c manifests.
+seed = 291
+order_seed = 2026
+repeats = 3
+kv_budgets = [49152, 65536]
+kv_margins = [256]
+kv_headrooms = [0.90]
+
+[scenario.short-light]
+mix = "short"
+arrival_rate = "light"
+interval_s = 5.0
+gsm8k = 10
+hotpotqa = 10
+low_benefit = true
+
+[scenario.short-queued]
+mix = "short"
+arrival_rate = "queued"
+interval_s = 0.5
+gsm8k = 10
+hotpotqa = 10
+
+[scenario.long-light]
+mix = "long"
+arrival_rate = "light"
+interval_s = 65.0
+longqa = 10
+
+[scenario.long-queued]
+mix = "long"
+arrival_rate = "queued"
+interval_s = 5.0
+longqa = 10
+
+[scenario.mixed-light]
+mix = "mixed"
+arrival_rate = "light"
+interval_s = 45.0
+gsm8k = 5
+hotpotqa = 5
+longqa = 10
+
+[scenario.mixed-queued]
+mix = "mixed"
+arrival_rate = "queued"
+interval_s = 3.0
+gsm8k = 5
+hotpotqa = 5
+longqa = 10
