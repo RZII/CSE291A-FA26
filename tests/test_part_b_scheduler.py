@@ -1,5 +1,6 @@
 """Production Adaptive K checks against a controlled loopback runtime."""
 
+import asyncio
 import json
 import socket
 import subprocess
@@ -13,6 +14,10 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from agent.arrival_trace import ArrivalTrace, TaskOffer
+from agent.events import EventLog
+from agent.open_loop import run_open_loop
+from agent.working_set_gate import WorkingSetGate
 from scripts.phase2_metrics import make_timeline, policy_metrics
 
 
@@ -180,6 +185,64 @@ def rows_by_id(log):
     if not log.exists():
         return {}
     return {row["request_id"]: row for row in map(json.loads, log.read_text().splitlines())}
+
+
+def test_working_set_gate_and_adaptive_scheduler_with_open_loop(tmp_path):
+    async def scenario(origin, scheduler_log, runtime):
+        offers = tuple(TaskOffer(name, "gsm8k", 0) for name in ("first", "second"))
+        trace = ArrivalTrace(0, offers)
+        tasks = {item.task_id: {"id": item.task_id, "type": item.task_type} for item in offers}
+        gate = WorkingSetGate(415, str(ROOT / "role_b/growth-historical.json"))
+        agent_log = EventLog(tmp_path / "agent-events.jsonl", "integration", phase2=True)
+        events = []
+
+        async def run(task, agent_id):
+            task_id = task["id"]
+            agent_log.write("request_prepared", task_id=task_id, agent_id=agent_id,
+                            step=1, input_tokens=runtime.tokens, output_token_limit=20, count_error=None)
+            status, _ = await asyncio.to_thread(send_request, origin, task_id)
+            assert status == 200
+            return {"status": "answered", "final_answer": "ok", "grade": {"correct": True}}
+
+        replay = asyncio.create_task(run_open_loop(
+            trace, tasks, run, lambda event, **fields: events.append({"event": event, **fields}),
+            max_active_tasks=2, queue_capacity=2, task_timeout_s=5, gate=gate, agent_log=agent_log,
+        ))
+        try:
+            assert await asyncio.to_thread(runtime.started["first"].wait, 2)
+            async with asyncio.timeout(2):
+                while not any(e["event"] == "task_admission_decision" and e["task_id"] == "second"
+                              and not e["allowed"] for e in events):
+                    await asyncio.sleep(0.01)
+            assert not runtime.started["second"].is_set()
+            assert any(e["event"] == "working_set_update" and e["source"] == "request_prepared"
+                       and e["working_set_tokens"] == 158 for e in events)
+            runtime.finish["first"].set()
+            assert await asyncio.to_thread(runtime.started["second"].wait, 2)
+            runtime.finish["second"].set()
+            results = await replay
+            assert [r["status"] for r in results] == ["completed", "completed"]
+            assert gate.total == 0
+            first_terminal = next(e["elapsed_s"] for e in events
+                                  if e["event"] == "task_terminal" and e["task_id"] == "first")
+            second_start = next(e["elapsed_s"] for e in events
+                                if e["event"] == "task_start" and e["task_id"] == "second")
+            assert first_terminal <= second_start
+            await asyncio.to_thread(wait_until, lambda: len(rows_by_id(scheduler_log)) == 2,
+                                    "scheduler feedback was not logged")
+            rows = rows_by_id(scheduler_log)
+            assert set(rows) == {"first", "second"}
+            assert all(row["policy_feedback_window"]["counted"] for row in rows.values())
+            assert all(row["policy_k_current"] == 2 for row in rows.values())
+        finally:
+            if not replay.done():
+                replay.cancel()
+                await asyncio.gather(replay, return_exceptions=True)
+            agent_log.close()
+
+    runtime = ControlledRuntime(("first", "second"))
+    with running_scheduler(tmp_path, runtime) as (origin, _port, log):
+        asyncio.run(scenario(origin, log, runtime))
 
 
 def test_stream_overflow_lowers_future_k_without_interrupting_inflight(tmp_path):
