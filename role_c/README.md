@@ -3,7 +3,7 @@
 团队计划 §3 的交付：开发集和测试集清单、来源与泄漏审计。文件格式按 D 的 [接入说明](../role_d/integration.md)
 "C 的输入"一节，D 的 planner（`scripts/phase2_plan.py::manifests`）可以直接读取。
 
-**状态：草稿，`audit.json` 里 `approved=false`，D 的 planner 会拒绝。组里确认后再批准（见下文）。**
+**状态：已批准。** 2026-12-06 组里确认后记录，`audit.json` 里 `approved=true`、`approved_by="Hanxiang (team confirmed)"`。D 的 planner 可以直接读取。
 
 ## 划分
 
@@ -27,28 +27,31 @@
 
 ```bash
 uv run --group build python scripts/build_tasks.py gsm8k hotpotqa   # 重建数据，git diff data/ 应为空
-uv run python -m scripts.phase2_c_split                              # 重建三份清单，git diff role_c/ 应为空
+uv run python -m scripts.phase2_c_split --out "$TMPDIR/c1-check"  # 重新审计到临时目录
+cmp role_c/development.json "$TMPDIR/c1-check/development.json" && cmp role_c/test.json "$TMPDIR/c1-check/test.json"
 uv run pytest -q tests/test_phase2_c_split.py tests/test_tasks.py
 ```
 
 ## 批准和交给 D
 
-组里确认划分后运行下面的命令，然后提交 `role_c/audit.json`：
+2026-12-06 组里确认后已运行下面的命令并提交了 `role_c/audit.json`。它按当时所有分支重新扫描了一遍，结果和草稿相同：清单不变，测试集 0 题被观察过。
 
 ```bash
-uv run python -m scripts.phase2_c_split --approve "<确认人>"
+uv run python -m scripts.phase2_c_split --approve "Hanxiang (team confirmed)"
 ```
+
+**不要再对 `role_c/` 运行这个脚本。** 重新扫描的分支 commit 会变，所以 `audit.json` 的哈希也会变，D 的 spec 就对不上；不带 `--approve` 还会把批准改回 false。要复查，用上面的 `--out "$TMPDIR/..."`。
 
 D 的 spec（放在 `experiments/` 下的 TOML，路径相对 TOML 所在目录）引用方式：
 
 ```toml
 [split]
-development = { path = "../role_c/development.json", sha256 = "<sha256>" }
-test = { path = "../role_c/test.json", sha256 = "<sha256>" }
-audit = { path = "../role_c/audit.json", sha256 = "<sha256>" }
+development = { path = "../role_c/development.json", sha256 = "e77e5d7c9b97f99fc4e6278d4b45d4dc1aa53d899ec8d334bfe4d9d8486ee0f6" }
+test = { path = "../role_c/test.json", sha256 = "1a469fea67b0ee94aa4aa20583418edd14fe56b435d83c18aa60a0408982583d" }
+audit = { path = "../role_c/audit.json", sha256 = "67eacf73746025b3fb027ed57c30e6fbef122c8222a5f7545d7d509ffa5c4b1a" }
 ```
 
-sha256 用 `shasum -a 256 role_c/*.json` 取。批准会改变 `audit.json` 的哈希，所以要用批准后的值。
+这些是批准后的值，可以用 `shasum -a 256 role_c/*.json` 核对。D 的 `phase2_aws_prepare prepare` 会自己读文件算哈希。
 
 **注意：** 数据文件变了（GSM8K/HotpotQA 各 70 行，语料 695 段）。之后所有 Phase 2 运行都要用这个分支的 `data/`；之前的试点结果（D 的 3 题、B 的 14 题）是在旧数据哈希下跑的，只作工程验证。
 
@@ -130,16 +133,17 @@ uv run python -m scripts.phase2_c_table --mock --out "$TMPDIR/c2-mock" && cat "$
 
 团队计划 §6、§8 成员 C 第 3 项：在开发集上跑 6 组，按 §6.3 选出一组，或者报告没有合格组。**还没跑。** B 已合进 main（b541c5d），A 的任务闸门 `agent.working_set_gate:WorkingSetGate` 也已在 main（629843d）。还缺：
 
-1. 审计批准；
-2. D 的开发集基线；
-3. 按开发集重新拟合的增长表；
-4. 组里批准 GPU 预算（C-2 估约 7–12 h、$7–12）。
+1. D 的开发集基线；
+2. 按开发集重新拟合的增长表；
+3. 组里批准 GPU 预算（C-2 估约 7–12 h、$7–12）。
+
+数据划分已在 2026-12-06 批准。
 
 ## 顺序
 
 | 步 | 谁 | 产出 | 依赖 |
 |---|---|---|---|
-| 1 | 组里 | `role_c/audit.json` 里 `approved=true`（见上文"批准和交给 D"） | — |
+| 1 | 组里 | `role_c/audit.json` 里 `approved=true`（已完成，2026-12-06） | — |
 | 2 | D | 开发集 spec、结果目录、`baseline.json` | 1 |
 | 3 | B 或任何人 | 按开发集重新拟合的增长表 | 2 的事件日志 |
 | 4 | A | `agent.working_set_gate:WorkingSetGate`（已完成，见 [A 的交接说明](../role_d/role_a_handoff.md)） | — |

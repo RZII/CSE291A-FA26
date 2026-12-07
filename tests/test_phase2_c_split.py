@@ -1,4 +1,4 @@
-"""Role C manifests against D's planner: refused while the audit is a draft, accepted once approved,
+"""Role C manifests against D's planner: a draft audit is refused, the committed (team-approved) one is accepted,
 and D's leakage guard still blocks a test task marked as observed."""
 
 import json
@@ -30,13 +30,19 @@ def approve(audit: dict):
     audit["approved"] = True
 
 
+def draft(audit: dict):
+    audit.update(approved=False, approved_by=None)
+
+
 def test_draft_audit_is_refused(tmp_path):
     with pytest.raises(Blocked, match="approved=true"):
-        manifests(tmp_path, staged(tmp_path), need_test=True)
+        manifests(tmp_path, staged(tmp_path, draft), need_test=True)
 
 
-def test_approved_manifests_pass_d_leakage_checks(tmp_path):
-    dev, test = manifests(tmp_path, staged(tmp_path, approve), need_test=True)
+def test_committed_audit_is_approved_and_passes_d_leakage_checks(tmp_path):
+    audit = json.loads((ROLE_C / "audit.json").read_text())
+    assert audit["approved"] is True and audit["approved_by"]
+    dev, test = manifests(tmp_path, staged(tmp_path), need_test=True)  # the committed files, unedited
     assert len(dev) == 140 and len(test) == 50
 
 
