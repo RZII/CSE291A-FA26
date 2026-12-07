@@ -1,5 +1,7 @@
 # CSE 291A Phase 2 成员 D 交付
 
+[正式开发集基线 · 54 轮 GPU 结果与 C 交接](../results/phase2-d-development-20261207/README.md)
+
 从 [当前状态与验收](status.md) 查看已运行的验证、阻塞和继续执行所需条件。
 
 | 内容 | 入口 |
