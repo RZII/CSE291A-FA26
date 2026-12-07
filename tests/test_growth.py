@@ -6,6 +6,14 @@ import pytest
 
 from agent.growth import GrowthEstimator, build_growth_table, nearest_rank
 from scripts.phase2_growth import main
+from scripts.phase2_reproduce_growth import FROZEN_TABLE, reproduce
+
+
+def test_frozen_table_reproduces_from_published_development_replay():
+    data = reproduce()
+    assert data == FROZEN_TABLE.read_bytes()
+    checksum = FROZEN_TABLE.with_suffix(".sha256").read_text().split()[0]
+    assert hashlib.sha256(data).hexdigest() == checksum
 
 
 def manifest(*ids, frozen=True, partition="development"):
@@ -197,4 +205,72 @@ def test_loader_rejects_unsupported_or_undersampled_claims():
         GrowthEstimator(invalid)
     table["estimates"]["longqa"]["initial"]["source"] = "development_p90"
     with pytest.raises(ValueError, match="minimum unique-task"):
+        GrowthEstimator(table)
+
+
+def identified_trajectory(task_id="a", counts=(100, 200)):
+    rows = trajectory(task_id, counts, prepared=True)
+    for row in rows:
+        if row["event"] in {"request_prepared", "request_sent", "request_end"}:
+            row["request_id"] = f"request-{row['step']}"
+    return rows
+
+
+@pytest.mark.parametrize("event", ["request_prepared", "request_sent", "request_end"])
+def test_duplicate_request_event_is_excluded_instead_of_silently_merged(event):
+    rows = identified_trajectory()
+    duplicate = copy.deepcopy(next(row for row in rows if row["event"] == event))
+    rows.append(duplicate)
+    table = build_growth_table(manifest("a"), {"run": rows}, minimum_samples=1)
+    assert table["coverage"]["eligible_executions"] == 0
+    assert table["coverage"]["exclusion_reasons"] == {"duplicate_request_events": 1}
+    assert GrowthEstimator(table).lookup("longqa")["growth_source"] == "conservative_fallback"
+
+
+def test_different_request_ids_cannot_supply_input_and_decode_for_one_step():
+    rows = identified_trajectory()
+    next(row for row in rows if row["event"] == "request_end")["request_id"] = "unrelated-request"
+    table = build_growth_table(manifest("a"), {"run": rows}, minimum_samples=1)
+    assert table["coverage"]["eligible_executions"] == 0
+    assert table["coverage"]["exclusion_reasons"] == {"request_identity_mismatch": 1}
+
+
+def test_request_identity_cannot_be_reused_at_another_step():
+    rows = identified_trajectory()
+    for row in rows:
+        if row.get("request_id") is not None:
+            row["request_id"] = "same-request"
+    table = build_growth_table(manifest("a"), {"run": rows}, minimum_samples=1)
+    assert table["coverage"]["exclusion_reasons"] == {"request_identity_mismatch": 1}
+
+
+@pytest.mark.parametrize("identity", [None, "", 42, []])
+def test_partly_missing_or_malformed_request_identity_is_not_a_complete_step(identity):
+    rows = identified_trajectory()
+    next(row for row in rows if row["event"] == "request_prepared")["request_id"] = identity
+    table = build_growth_table(manifest("a"), {"run": rows}, minimum_samples=1)
+    assert table["coverage"]["exclusion_reasons"] == {"invalid_request_identity": 1}
+
+
+def test_identified_and_legacy_unidentified_valid_histories_produce_same_estimates():
+    identified = identified_trajectory()
+    legacy = [{key: value for key, value in row.items() if key != "request_id"} for row in identified]
+    first = build_growth_table(manifest("a"), {"run": identified}, minimum_samples=1)
+    second = build_growth_table(manifest("a"), {"run": legacy}, minimum_samples=1)
+    assert first["estimates"] == second["estimates"]
+    assert first["coverage"] == second["coverage"]
+
+
+def test_loader_rejects_missing_reason_before_runtime_lookup_can_fail():
+    table = build_growth_table(manifest("a"), {"run": trajectory("a", [1, 2])})
+    del table["estimates"]["longqa"]["initial"]["reason"]
+    with pytest.raises(ValueError, match="invalid context estimate"):
+        GrowthEstimator(table)
+
+
+@pytest.mark.parametrize("step", ["0", "01", "-1", "1.0", 1])
+def test_loader_rejects_unreachable_or_ambiguous_step_keys(step):
+    table = build_growth_table(manifest("a"), {"run": trajectory("a", [1, 2])})
+    table["estimates"]["longqa"]["steps"][step] = table["estimates"]["longqa"]["steps"]["1"]
+    with pytest.raises(ValueError, match="growth step key"):
         GrowthEstimator(table)
