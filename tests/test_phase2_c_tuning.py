@@ -1,17 +1,26 @@
-"""Role C tuning preparation (team plan §6, §8 C-2), checked with mock results only:
-the shared workload is a valid development matrix for D, the tuning grid is the plan's six groups,
+"""Role C tuning (team plan §6, §8 C-2/C-3), checked without GPU results: the shared workload is a valid
+development matrix for D, the derived tuning spec replays it with the plan's six groups and passes D's checks,
 D's §6.3 rule behaves at its boundaries, and the record table shows what the rule decided."""
 
 import csv
+import inspect
 import json
+import platform
+import tarfile
 import tomllib
 from collections import Counter
 from pathlib import Path
 
 import pytest
 
+from agent.adaptive_k import AdaptiveKController
+from scripts import phase2_c_tuning_spec
+from scripts.phase2_aws_prepare import pins_toml
 from scripts.phase2_c_table import mock_evidence, render
-from scripts.phase2_plan import file_hash, make_design, write_json
+from scripts.phase2_c_tuning_spec import ADAPTIVE_K_CONFIG, checked_toml, replay_agent_config
+from scripts.phase2_experiment import policy_args
+from scripts.phase2_plan import digest, file_hash, make_design, write_json
+from scripts.phase2_runtime import component_refs
 from scripts.phase2_selection import check_candidates
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -31,10 +40,28 @@ def staged_split(tmp_path: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
-def development_design(tmp_path: Path) -> dict:
+# Stands in for the runtime pins D's `phase2_aws_prepare prepare` collects on the instance.
+PINS = {"project_commit": "0" * 40, "llama_commit": "1" * 40, "model_sha256": "2" * 64, "server_sha256": "3" * 64,
+        "cmake_cache": {"path": "/home/ec2-user/llama.cpp/build/CMakeCache.txt", "sha256": "4" * 64},
+        "gpu_name": "NVIDIA L4", "gpu_memory_mib": 23034, "driver_version": "580.95.05", "machine_class": "g6.2xlarge",
+        "image_id": "ami-0123456789abcdef0",
+        "runtime_artifacts": [{"path": "/home/ec2-user/llama.cpp/build/bin/libggml.so", "sha256": "5" * 64}]}
+
+
+def development_spec(tmp_path: Path) -> Path:
+    """Shaped like D's `prepare --development --split-audit` output: the workload, absolute [split] references to C's
+    development manifest and audit, and the pins. The [agent] override (a dotted key) is a harmless default."""
+    staged_split(tmp_path)  # C's manifests with the audit approved
+    refs = "".join(f'{name} = {{ path = {json.dumps(str(tmp_path / f"{name}.json"))}, '
+                   f'sha256 = "{file_hash(tmp_path / f"{name}.json")}" }}\n' for name in ("development", "audit"))
     spec = tmp_path / "development.toml"
-    spec.write_text(WORKLOAD.read_text() + "\n" + staged_split(tmp_path))
-    return make_design(spec, "development")
+    spec.write_text(WORKLOAD.read_text() + '\n[agent]\n"agent.max_steps" = 16\n\n[split]\n' + refs + "\n"
+                    + pins_toml(PINS))
+    return spec
+
+
+def development_design(tmp_path: Path) -> dict:
+    return make_design(development_spec(tmp_path), "development")
 
 
 def test_workload_is_a_development_matrix_on_c_manifests(tmp_path):
@@ -50,24 +77,81 @@ def test_workload_is_a_development_matrix_on_c_manifests(tmp_path):
     assert Counter(task.split("-")[0] for task in tasks) == {"gsm8k": 5, "hotpotqa": 5, "longqa": 10}
 
 
-def test_derived_tuning_spec_replays_development_traces_with_the_plan_six_groups(tmp_path):
-    development = development_design(tmp_path)
+# ---- C-3: the tuning spec derived from D's development spec ----
+
+STAND_IN_GATE = "agent.open_loop:make_trace"  # any git-tracked production callable, until A's gate lands
+FAKE_HEAD = "a" * 40
+
+
+def development_out(tmp_path: Path, design: dict) -> Path:
+    """Stands in for D's development results: plan.json, matrix-state.json and one completed mixed run."""
+    out = tmp_path / "development-results"
+    job = next(job for job in design["jobs"] if job["mix"] == "mixed")
+    attempt = f"runs/{job['job_id']}/attempt-1"
+    (out / attempt).mkdir(parents=True)
+    write_json(out / "plan.json", {"design_sha256": digest(design), "design": design})
+    write_json(out / "matrix-state.json", {"design_sha256": digest(design), "blocked_reason": None,
+                                            "jobs": {job["job_id"]: {"state": "completed", "attempt": attempt}}})
+    write_json(out / attempt / "effective.json", {"comparison": {
+        "agent_config": replay_agent_config(design),
+        "environment": {"python": platform.python_version(), "os": platform.platform()}}})
+    return out
+
+
+def baseline_evidence(tmp_path: Path, development: dict, out: Path) -> Path:
+    """Stands in for D's GPU `phase2_selection baselines` output on those runs."""
     kv = {"profile": "kv-k2-b49152-m256-h900", "group": "kv", "k": 2,
           "parameters": {"kv_budget": 49152, "kv_margin_tokens": 256, "kv_headroom": 0.9}}
-    split = tomllib.loads(staged_split(tmp_path))["split"]
-    write_json(tmp_path / "baseline.json", {  # stands in for D's GPU baseline selection
-        "status": "selected", "stage": "development", "mode": "gpu", "candidates": {"mock": {}}, "inputs": {"mock": 1},
-        "development_split": split["development"],
+    path = tmp_path / "baseline.json"
+    write_json(path, {
+        "status": "selected", "stage": "development", "mode": "gpu", "candidates": {"mock": {}},
+        "inputs": {"development_plan_sha256": file_hash(out / "plan.json")},
+        "development_split": development["split"]["development"],
         "control": {key: development[key] for key in ("resource", "agent", "pins", "data_sha256")},
         "fifo": {"profile": "fifo-k2", "group": "fifo", "k": 2, "parameters": {}}, "kv": kv})
-    # The README recipe: the workload without its short/long scenarios, plus [split] and D's selection.
-    text = WORKLOAD.read_text()
-    kept = text[:text.index("[scenario.short-light]")] + text[text.index("[scenario.mixed-light]"):]
-    spec = tmp_path / "tuning.toml"
-    spec.write_text(kept + "\n" + staged_split(tmp_path) + "[selections]\n"
-                    f'baseline = {{ path = "baseline.json", sha256 = "{file_hash(tmp_path / "baseline.json")}" }}\n')
+    return path
 
-    tuning = make_design(spec, "tuning")
+
+def staged_development(tmp_path: Path) -> dict:
+    spec = development_spec(tmp_path)
+    design = make_design(spec, "development")
+    out = development_out(tmp_path, design)
+    return {"--development-spec": spec, "--development-out": out, "--baseline": baseline_evidence(tmp_path, design, out),
+            "--task-gate": STAND_IN_GATE, "--out": tmp_path / "tuning.toml"}
+
+
+def build(monkeypatch, args: dict, *extra: str) -> int:
+    monkeypatch.setattr(phase2_c_tuning_spec, "clean_head", lambda: FAKE_HEAD)  # this test tree may be dirty
+    monkeypatch.setattr("sys.argv", ["phase2_c_tuning_spec", *[str(x) for pair in args.items() for x in pair], *extra])
+    return phase2_c_tuning_spec.main()
+
+
+def test_builder_changes_four_things_and_d_accepts_the_result(tmp_path, monkeypatch):
+    args = staged_development(tmp_path)
+    growth = tmp_path / "growth.json"
+    growth.write_text("{}\n")
+    assert build(monkeypatch, args, "--task-gate-input", f"growth_table={growth}") == 0
+    baseline, out = args["--baseline"], args["--out"]
+
+    source, derived = tomllib.loads(args["--development-spec"].read_text()), tomllib.loads(out.read_text())
+    unchanged = ("pins", "scenario", "selections", "components")
+    assert {k: v for k, v in derived.items() if k not in unchanged} == {k: v for k, v in source.items() if k not in unchanged}
+    assert derived["scenario"] == {k: v for k, v in source["scenario"].items() if k.startswith("mixed-")}  # 1
+    assert derived["pins"] == PINS | {"project_commit": FAKE_HEAD}  # 2
+    assert derived["selections"] == {"baseline": {"path": str(baseline), "sha256": file_hash(baseline)}}  # 3
+    gate, adaptive = derived["components"]["task_gate"], derived["components"]["adaptive_k"]  # 4
+    assert gate["kind"] == adaptive["kind"] == "production"
+    assert gate["inputs"] == {"growth_table": {"path": str(growth), "sha256": file_hash(growth)}}
+    assert adaptive["factory"] == "agent.adaptive_k:AdaptiveKController" and adaptive["config"] == ADAPTIVE_K_CONFIG
+    assert adaptive["path"] == str(ROOT / "agent" / "adaptive_k.py")
+    # The frozen settings are B's code defaults, and they are all of B's settings outside the plan's grid.
+    defaults = {name: p.default for name, p in inspect.signature(AdaptiveKController).parameters.items()}
+    grid = {"initial_k", "min_k", "max_k", "reuse_low", "reuse_high", "window_requests"}
+    assert ADAPTIVE_K_CONFIG == {key: value for key, value in defaults.items() if key not in grid}
+
+    # D's planner accepts it: the plan's six groups on the development mixed traces, with D's KV choice.
+    development = json.loads((args["--development-out"] / "plan.json").read_text())["design"]
+    tuning = make_design(out, "tuning")
     assert len(tuning["jobs"]) == 6 * 2 * 3
     assert tuning["traces"] == {k: v for k, v in development["traces"].items() if k.startswith("mixed-")}
     profiles = {job["profile"]: job for job in tuning["jobs"]}
@@ -76,8 +160,112 @@ def test_derived_tuning_spec_replays_development_traces_with_the_plan_six_groups
         params = job["parameters"]
         assert (params["reuse_low"], params["reuse_high"]) == ((0.4, 0.7) if name.endswith("r1") else (0.6, 0.85))
         assert job["k"] == 2  # initial K
-        assert params | kv["parameters"] == params  # D's selected request budget
+        assert params | json.loads(baseline.read_text())["kv"]["parameters"] == params
         assert (params["min_k"], params["max_k"], params["window_requests"]) == (1, 4, 20)
+    assert replay_agent_config(tuning) == replay_agent_config(development)
+
+    # D's run-time component check passes, and B's controller accepts the exact config every job will pass it.
+    components = component_refs(tuning, tmp_path, {"agentgate"})
+    assert components["task_gate"]["config"] == {"growth_table": str(growth)}
+    for job in tuning["jobs"]:
+        _, scheduler = policy_args(job, components)
+        options = json.loads(scheduler[scheduler.index("--adaptive-config") + 1])
+        assert AdaptiveKController(**options).config == options
+
+
+def test_replayed_agent_config_matches_a_real_d_run():
+    """B's AWS pilot ran on D's harness; the builder must reproduce the agent config and read the environment
+    fields exactly as D's run recorded them (otherwise its pre-flight check means nothing)."""
+    with tarfile.open(ROOT / "results/part-b-aws-20261201/raw-logs.tar.gz") as tar:
+        plan = json.load(tar.extractfile("part-b-aws/results/plan.json"))
+        run = "part-b-aws/results/runs/mixed-queued-r0--fixed-k2/attempt-1796169956416737627/effective.json"
+        recorded = json.load(tar.extractfile(run))["comparison"]
+    assert replay_agent_config(plan["design"]) == recorded["agent_config"], \
+        "config.toml or agent/config.py changed since the GPU runs: new runs are not comparable with old ones"
+    assert recorded["agent_config"]["llm"]["read_timeout_s"] == plan["design"]["resource"]["network_timeout_s"]
+    assert {"python", "os"} <= recorded["environment"].keys()
+
+
+def edit_json(path: Path, change) -> None:
+    value = json.loads(path.read_text())
+    change(value)
+    write_json(path, value)
+
+
+@pytest.mark.parametrize("case, message", [
+    ("spec not behind the plan", "does not reproduce"),  # e.g. a recalibrated interval
+    ("baseline from another plan", "not selected from"),
+    ("agent config drift", "['agent_config']"),
+    ("python drift", "['python']"),
+    ("no completed runs", "no completed mixed"),
+    ("test fixture gate", "test fixtures"),
+    ("missing gate module", "agent.no_such_module"),
+    ("bad gate input", "NAME=PATH"),
+    ("out elsewhere", "next to --development-spec"),
+])
+def test_builder_refuses_and_writes_nothing(tmp_path, monkeypatch, capsys, case, message):
+    args = staged_development(tmp_path)
+    results = args["--development-out"]
+    effective = results / next(iter(json.loads((results / "matrix-state.json").read_text())["jobs"].values()))["attempt"] / "effective.json"
+    extra = []
+    if case == "spec not behind the plan":
+        args["--development-spec"] = tmp_path / "development-old.toml"
+        args["--development-spec"].write_text((tmp_path / "development.toml").read_text()
+                                              .replace("interval_s = 3.0", "interval_s = 2.0"))
+    elif case == "baseline from another plan":
+        edit_json(args["--baseline"], lambda v: v["inputs"].update(development_plan_sha256="0" * 64))
+    elif case == "agent config drift":
+        edit_json(effective, lambda v: v["comparison"]["agent_config"]["agent"].update(max_steps=8))
+    elif case == "python drift":
+        edit_json(effective, lambda v: v["comparison"]["environment"].update(python="3.13.0"))
+    elif case == "no completed runs":
+        edit_json(results / "matrix-state.json", lambda v: [job.update(state="failed") for job in v["jobs"].values()])
+    elif case == "test fixture gate":
+        args["--task-gate"] = "tests.fixtures.phase2_policies:OneAtATimeGate"
+    elif case == "missing gate module":
+        args["--task-gate"] = "agent.no_such_module:Gate"
+    elif case == "bad gate input":
+        extra = ["--task-gate-input", "growth_table"]
+    elif case == "out elsewhere":
+        (tmp_path / "other").mkdir()
+        args["--out"] = tmp_path / "other" / "tuning.toml"
+    with pytest.raises(SystemExit) as exit_:
+        build(monkeypatch, args, *extra)
+    assert exit_.value.code == 2 and message in capsys.readouterr().err
+    assert not args["--out"].exists()
+
+
+def test_builder_keeps_an_existing_spec_and_needs_a_clean_pinned_checkout(tmp_path, monkeypatch):
+    clean_head = phase2_c_tuning_spec.clean_head  # build() replaces it
+    args = staged_development(tmp_path)
+    args["--out"].write_text("keep\n")
+    with pytest.raises(SystemExit):
+        build(monkeypatch, args)
+    assert args["--out"].read_text() == "keep\n"
+
+    template = tmp_path / "template.toml"
+    template.write_text(WORKLOAD.read_text())
+    with pytest.raises(ValueError, match="pinned development spec"):
+        phase2_c_tuning_spec.tuning_spec(template, args["--baseline"], STAND_IN_GATE, STAND_IN_GATE, {})
+
+    def git(status):
+        return lambda *argv: status if "status" in argv else FAKE_HEAD
+    monkeypatch.setattr(phase2_c_tuning_spec, "command", git(" M agent/task_gate.py"))
+    with pytest.raises(ValueError, match="commit or stash"):
+        clean_head()
+    monkeypatch.setattr(phase2_c_tuning_spec, "command", git(""))
+    assert clean_head() == FAKE_HEAD
+
+
+def test_toml_writer_round_trips_spec_values():
+    value = {"seed": 291, "flag": True, "kv_headrooms": [0.9], "agent": {"agent.max_steps": 16, "名字 🙂": "ü"},
+             "scenario": {"mixed-light": {"interval_s": 45.0, "mix": "mixed"}},
+             "pins": {"image_id": "ami-0", "cmake_cache": {"path": "/a b/ü.txt", "sha256": "4" * 64},
+                      "runtime_artifacts": [{"path": "/x\"y.so", "sha256": "5" * 64}]},
+             "components": {"task_gate": {"kind": "production", "inputs": {}}}}
+    assert tomllib.loads(checked_toml(value)) == value
+    with pytest.raises(ValueError):
+        checked_toml({"name": "a\x7fb"})  # TOML strings cannot hold DEL; refuse rather than write a broken spec
 
 
 # ---- §6.3 at its boundaries: plan-size runs with 10 long tasks, three runs per arrival rate ----
