@@ -1,8 +1,47 @@
 # Phase 2 Part B: request concurrency and context growth
 
-This implementation builds on `phase2-role-d` at `763fd59`. It supplies B's
-production controller and development-data growth estimates. A's task gate and
-C's final manifests/parameter selection remain separate components.
+Use [growth-development.json](growth-development.json) with A's production
+task gate for C's tuning runs. The table and the adaptive request controller
+are B's two inputs to the experiment.
+
+## Frozen development table · December 7, 2026
+
+The fit uses all 54 completed mixed development runs published by D at
+`fb13db8`. Both arrival rates, all nine FIFO/KV profiles and all three repeats
+contribute. All 1,080 answered executions and 6,104 requests had usable token
+counts. No execution was excluded or needed an output cap to replace a
+missing decode count. The same 20 tasks were repeated from C's 140-task
+frozen development manifest. The fit used development events only.
+[D's replay and audit](../results/phase2-d-development-20261207/README.md)
+
+| Task type | Unique tasks | Initial input p90 (tokens) | Remaining growth at step 1, p90 (tokens) |
+| --- | ---: | ---: | ---: |
+| GSM8K | 5 | 273 | 250 |
+| HotpotQA | 5 | 261 | 1,676 |
+| LongQA | 10 | 289 | 17,573 |
+
+Four observed steps had fewer than five unique tasks. GSM8K step 3 had one,
+HotpotQA step 3 had three, and LongQA steps 15 and 16 had four and one.
+Each uses the 32,768-token fallback. The JSON includes the support and
+estimate source for each step, the digest of each event file, and the hashes
+of D's replay archive, development plan and split audit.
+
+From the repository root, the first command verifies the distributed table.
+The second rebuilds it in memory from the published archive and compares
+every byte with the committed file. Both checks run locally.
+
+```bash
+shasum -a 256 -c role_b/growth-development.sha256
+uv run python -m scripts.phase2_reproduce_growth
+```
+
+C should point `--task-gate-input "growth_table_path=$PWD/role_b/growth-development.json"`
+at these exact bytes in D's pinned environment. The tuning spec records the
+table SHA-256 and both production component hashes. The request controller
+starts at K=2, is bounded to 1–4, and uses 20-request windows. The six groups
+pair the three working-set budgets with the two reuse-threshold pairs.
+D's selected fixed K=1 is the baseline for comparison. C selects final
+parameters after the 36 tuning runs. [C's runbook](../role_c/README.md)
 
 ## Adaptive request concurrency
 
@@ -101,9 +140,9 @@ uv run python -m scripts.phase2_growth \
   --output work/part-b-growth.json
 ```
 
-A frozen development manifest is
-required by default; `--allow-unfrozen` explicitly labels historical pilot data.
-Replace the pilot table with C-approved development inputs before formal tuning.
+A frozen development manifest is required by default. The historical pilot
+can be reproduced with `--allow-unfrozen`. Use the December 7 frozen table
+above for formal tuning.
 
 ## Local and AWS checks
 

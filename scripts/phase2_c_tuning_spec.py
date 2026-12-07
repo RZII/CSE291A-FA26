@@ -26,12 +26,14 @@ from dataclasses import asdict
 from pathlib import Path
 
 from agent.config import load_config
+from agent.growth import GrowthEstimator
 from scripts.phase2_plan import Blocked, checked_plan, file_hash, make_design, read_json
 from scripts.phase2_runtime import ROOT, command, component_refs
 
 TUNING_RATES = {"light", "queued"}
 # B's AdaptiveKController settings outside the plan's six-group grid, frozen at B's defaults (role_b/README.md).
 ADAPTIVE_K_CONFIG = {"long_context_tokens": 8192, "min_long_samples": 5, "consecutive_windows": 2}
+WORKING_SET_GATE = "agent.working_set_gate:WorkingSetGate"
 
 
 def reference(path: Path) -> dict:
@@ -102,6 +104,16 @@ def tuning_spec(development_spec: Path, baseline: Path, task_gate: str, adaptive
                  if row["mix"] == "mixed" and row["arrival_rate"] in TUNING_RATES}
     if len(scenarios) != 2 or {row["arrival_rate"] for row in scenarios.values()} != TUNING_RATES:
         raise Blocked("the development spec needs exactly one mixed-light and one mixed-queued scenario")
+    if task_gate == WORKING_SET_GATE:
+        growth_path = task_gate_inputs.get("growth_table_path")
+        if growth_path is None:
+            raise Blocked("A's WorkingSetGate requires --task-gate-input growth_table_path=<formal development table>")
+        growth = GrowthEstimator.load(growth_path).table
+        if growth.get("manifest_frozen") is not True or growth.get("pilot_only") is not False:
+            raise Blocked("A's tuning growth table must use a frozen development manifest, not a historical pilot")
+        expected_manifest = spec["split"].get("development", {}).get("sha256")
+        if not expected_manifest or growth.get("manifest_sha256") != expected_manifest:
+            raise Blocked("A's growth table was fitted on a different frozen development manifest")
     return spec | {
         "scenario": scenarios,
         "pins": spec["pins"] | {"project_commit": clean_head()},

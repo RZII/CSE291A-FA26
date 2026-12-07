@@ -70,6 +70,32 @@ def _estimate(values, minimum_samples, fallback):
     }
 
 
+def _request_identity_problem(rows):
+    """Do not stitch different or duplicated requests into a complete step.
+
+    Older development traces can omit request IDs entirely. Once a step has an
+    ID, every recorded request event for that step must carry the same nonempty
+    ID, and another step must not reuse it.
+    """
+    steps = defaultdict(list)
+    for row in rows:
+        if row.get("event") in REQUEST_EVENTS and _tokens(row.get("step")) and row["step"] > 0:
+            steps[row["step"]].append(row)
+    prior_ids = set()
+    for events in steps.values():
+        if any(count > 1 for count in Counter(row["event"] for row in events).values()):
+            return "duplicate_request_events"
+        identities = [row.get("request_id") for row in events]
+        if all(value is None for value in identities):
+            continue
+        if any(not isinstance(value, str) or not value for value in identities):
+            return "invalid_request_identity"
+        if len(set(identities)) != 1 or identities[0] in prior_ids:
+            return "request_identity_mismatch"
+        prior_ids.add(identities[0])
+    return None
+
+
 def build_growth_table(manifest, event_sources, *, minimum_samples=5,
                        fallback_initial_tokens=DEFAULT_FALLBACK_TOKENS,
                        fallback_growth_tokens=DEFAULT_FALLBACK_TOKENS,
@@ -135,6 +161,10 @@ def build_growth_table(manifest, event_sources, *, minimum_samples=5,
             continue
         if any(row.get("event") == "request_error" for row in rows):
             exclusions["request_error"] += 1
+            continue
+        identity_problem = _request_identity_problem(rows)
+        if identity_problem:
+            exclusions[identity_problem] += 1
             continue
         prepared, ended, generated, output_limits = {}, {}, {}, {}
         expected, completed_steps = set(), set()
@@ -263,7 +293,7 @@ class GrowthEstimator:
     """Runtime adapter backed solely by a precomputed development table."""
 
     def __init__(self, table):
-        if (table.get("schema_version") != SCHEMA_VERSION
+        if (not isinstance(table, dict) or table.get("schema_version") != SCHEMA_VERSION
                 or table.get("kind") != "development-context-growth"
                 or table.get("partition") != "development"):
             raise ValueError("unsupported development growth table")
@@ -274,12 +304,17 @@ class GrowthEstimator:
             raise ValueError("invalid minimum_samples")
         if not isinstance(table.get("estimates"), dict):
             raise ValueError("invalid growth estimates")
-        for values in table["estimates"].values():
-            if not isinstance(values, dict) or not isinstance(values.get("steps"), dict):
+        for task_type, values in table["estimates"].items():
+            if (not isinstance(task_type, str) or not task_type or not isinstance(values, dict)
+                    or not isinstance(values.get("steps"), dict)):
                 raise ValueError("invalid task-type estimates")
+            for step in values["steps"]:
+                if not isinstance(step, str) or not step.isdecimal() or int(step) < 1 or str(int(step)) != step:
+                    raise ValueError("invalid growth step key")
             for estimate in [values.get("initial"), *values["steps"].values()]:
                 if (not isinstance(estimate, dict) or not _tokens(estimate.get("tokens"))
                         or not _tokens(estimate.get("sample_count"))
+                        or not isinstance(estimate.get("reason"), str) or not estimate["reason"]
                         or estimate.get("source") not in {"development_p90", "conservative_fallback"}):
                     raise ValueError("invalid context estimate")
                 if (estimate["source"] == "development_p90"

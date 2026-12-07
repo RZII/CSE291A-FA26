@@ -131,11 +131,7 @@ uv run python -m scripts.phase2_c_table --mock --out "$TMPDIR/c2-mock" && cat "$
 
 # Phase 2 C-3：调参 runbook
 
-团队计划 §6、§8 成员 C 第 3 项：在开发集上跑 6 组，按 §6.3 选出一组，或者报告没有合格组。**还没跑。** B 已合进 main（b541c5d），A 的任务闸门 `agent.working_set_gate:WorkingSetGate` 也已在 main（629843d）。还缺：
-
-1. D 的开发集基线；
-2. 按开发集重新拟合的增长表；
-3. 组里批准 GPU 预算（C-2 估约 7–12 h、$7–12）。
+团队计划 §6、§8 成员 C 第 3 项是在开发集上跑 6 组，按 §6.3 选出一组，或者报告没有合格组。截至 2026-12-07，D 的 54 轮基线、B 的正式增长表和自适应 K、A 的任务闸门都已就绪。下一步由 C 在 D 的固定环境生成计划，按团队的 GPU 会话授权运行 36 轮。[D 的正式基线交付](../results/phase2-d-development-20261207/README.md)
 
 数据划分已在 2026-12-06 批准。
 
@@ -144,8 +140,8 @@ uv run python -m scripts.phase2_c_table --mock --out "$TMPDIR/c2-mock" && cat "$
 | 步 | 谁 | 产出 | 依赖 |
 |---|---|---|---|
 | 1 | 组里 | `role_c/audit.json` 里 `approved=true`（已完成，2026-12-06） | — |
-| 2 | D | 开发集 spec、结果目录、`baseline.json` | 1 |
-| 3 | B 或任何人 | 按开发集重新拟合的增长表 | 2 的事件日志 |
+| 2 | D | 54 轮开发集结果、配置及 `baseline.json`（已完成） | 1 |
+| 3 | B | 冻结的 [正式增长表](../role_b/growth-development.json)（已完成） | 2 的事件日志 |
 | 4 | A | `agent.working_set_gate:WorkingSetGate`（已完成，见 [A 的交接说明](../role_d/role_a_handoff.md)） | — |
 | 5 | C | 调参 36 轮、选择证据、记录表 | 2、3、4 |
 
@@ -162,34 +158,21 @@ uv run python -m scripts.phase2_c_table --mock --out "$TMPDIR/c2-mock" && cat "$
 变量沿用 D 的 [aws.md](../role_d/aws.md)：`SERVER`、`MODEL`、`AMI_ID`、`APPROVED_BY`、`MINUTES_LEFT`（这次会话批准的分钟数）、`INSTANCE_RATE`。另外三个目录：
 
 ```bash
-D_DIR=<D 放 development.toml 和 baseline.json 的目录>
-DEVELOPMENT_OUT=<D 的开发集结果目录，含 plan.json、matrix-state.json、runs/>
+D_DIR="$HOME/phase2-development-6aa1230"
+DEVELOPMENT_OUT="$D_DIR/results"
 C_DIR="$PWD/work/p2-c" && mkdir -p "$C_DIR"
 ```
 
-**第 2 步（D）。** 照 aws.md §3 做，只有一处不同：`--base` 要换成 C 冻结的负载文件，不能用 8 题的 pilot 文件，否则调参轨迹和基线对不上。
+**第 2 步（D，已完成）。** 沿用原环境的 `development.toml`、`baseline.json`、当次批准的 `effective-audit.json` 和 `results/`。需要恢复文件时，原件、校验值和路径见 [D 的复算说明](../results/phase2-d-development-20261207/README.md)。
+
+**第 3 步（B 的正式增长表，已完成）。** B 用 D 的 54 轮混合开发集日志拟合并冻结了增长表。在仓库根目录校验交付文件。第二条命令可以在本地从 Git 中的复算包重建并逐字节比对。
 
 ```bash
-uv run python -m scripts.phase2_aws_prepare prepare --model-file "$MODEL" --image-id "$AMI_ID" \
-  --base experiments/phase2_c_workload.toml --development role_c/development.json \
-  --split-audit role_c/audit.json --spec "$D_DIR/development.toml"
+sha256sum -c role_b/growth-development.sha256
+uv run python -m scripts.phase2_reproduce_growth
 ```
 
-之后 `plan` / `record-approval` / `run` / `phase2_selection baselines` 照 aws.md 执行，`--output` 写到 `"$D_DIR/baseline.json"`。
-
-**第 3 步（增长表）。** 用 D 开发矩阵里每个作业最新一次已完成的运行重新拟合，只用开发集题目。B 的脚本会拒绝清单以外的题：
-
-```bash
-events=()
-while read -r f; do events+=(--events "$f"); done < <(uv run python -c '
-import json, sys; from pathlib import Path
-out = Path(sys.argv[1]); jobs = json.loads((out / "matrix-state.json").read_text())["jobs"]
-print("\n".join(str(out / j["attempt"] / "events.jsonl") for j in jobs.values() if j.get("state") == "completed"))' "$DEVELOPMENT_OUT")
-uv run python -m scripts.phase2_growth --development-manifest role_c/development.json "${events[@]}" \
-  --output "$C_DIR/growth-development.json"
-```
-
-然后看输出的 `coverage`：`eligible_unique_tasks_by_type` 是每类有完整轨迹的题数。样本不够的类型或步数，会退回 B 设定的 32,768 tokens 保守值。
+这张表覆盖 5 道 GSM8K、5 道 HotpotQA 和 10 道 LongQA。四个已观测的后期步数因独立题少于 5 道，采用 32,768 tokens 的保守值。[样本数、估算值与复算说明](../role_b/README.md)
 
 **第 5 步（C）。** 生成调参 spec 和计划（各只做一次）：
 
@@ -197,7 +180,7 @@ uv run python -m scripts.phase2_growth --development-manifest role_c/development
 uv run python -m scripts.phase2_c_tuning_spec --development-spec "$D_DIR/development.toml" \
   --development-out "$DEVELOPMENT_OUT" --baseline "$D_DIR/baseline.json" \
   --task-gate agent.working_set_gate:WorkingSetGate \
-  --task-gate-input "growth_table_path=$C_DIR/growth-development.json" --out "$D_DIR/tuning.toml"
+  --task-gate-input "growth_table_path=$PWD/role_b/growth-development.json" --out "$D_DIR/tuning.toml"
 uv run python -m scripts.phase2_experiment plan --stage tuning --spec "$D_DIR/tuning.toml" \
   --plan "$C_DIR/tuning-plan.json"
 ```
@@ -268,7 +251,7 @@ uv run pytest -q tests/test_phase2_c_tuning.py -k changes_four --basetemp "$TMPD
   && cat "$TMPDIR"/c3-demo/test_builder*0/tuning.toml
 ```
 
-第二条命令用假 pins、假基线证据和一个假的开发集结果目录生成一份调参 spec。可以对照同目录下的 `development.toml` 看，它和 D 的 `prepare` 输出同样格式。组件用的是 A、B 真实的生产代码；增长表用 B 的历史试点表（`role_b/growth-historical.json`）代替第 3 步的开发集重新拟合结果。
+第二条命令用模拟的环境 pins、开发集结果和基线证据生成一份调参 spec。组件使用 A、B 的生产代码，示例增长表用模拟事件和临时冻结的开发清单生成。正式调参使用第 3 步校验过的仓库交付表。
 
 其他由测试确认的事：
 - A 的闸门按 D 的 runner 的方式（`agent.open_loop.load_task_gate`）用每一轮的实际参数构造，能成功构造，每组的 `working_set_budget` 都传到了闸门里。参数名写错（比如 `growth_table`）测试会失败。

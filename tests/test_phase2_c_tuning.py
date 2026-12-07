@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from agent.adaptive_k import AdaptiveKController
+from agent.growth import build_growth_table
 from agent.open_loop import load_task_gate
 from agent.working_set_gate import WorkingSetGate
 from scripts import phase2_c_tuning_spec
@@ -129,10 +130,25 @@ def build(monkeypatch, args: dict, *extra: str) -> int:
     return phase2_c_tuning_spec.main()
 
 
+def formal_growth(tmp_path: Path) -> Path:
+    """Synthetic complete development trajectory; this is an interface fixture, not a fitted result."""
+    development = json.loads((tmp_path / "development.json").read_text())
+    task = development["tasks"][0]
+    identity = {"task_id": task["task_id"], "task_type": task["task_type"], "run_id": "fixture"}
+    rows = [identity | {"event": "task_start"},
+            identity | {"event": "request_end", "step": 1,
+                        "timings": {"cache_n": 0, "prompt_n": 100, "predicted_n": 10}},
+            identity | {"event": "task_end", "status": "answered", "steps": 1}]
+    growth = tmp_path / "growth.json"
+    write_json(growth, build_growth_table(
+        development, {"synthetic-development-events": rows},
+        manifest_sha256=file_hash(tmp_path / "development.json")))
+    return growth
+
+
 def test_builder_changes_four_things_and_d_accepts_the_result(tmp_path, monkeypatch):
     args = staged_development(tmp_path)
-    growth = tmp_path / "growth.json"  # stands in for the development refit; A's gate loads it
-    growth.write_text((ROOT / "role_b" / "growth-historical.json").read_text())
+    growth = formal_growth(tmp_path)
     assert build(monkeypatch, args, "--task-gate-input", f"growth_table_path={growth}") == 0
     baseline, out = args["--baseline"], args["--out"]
 
@@ -179,6 +195,30 @@ def test_builder_changes_four_things_and_d_accepts_the_result(tmp_path, monkeypa
         assert isinstance(gate, WorkingSetGate) and gate.budget == job["parameters"]["working_set_budget"]
         options = json.loads(scheduler[scheduler.index("--adaptive-config") + 1])
         assert AdaptiveKController(**options).config == options
+
+
+@pytest.mark.parametrize("case,message", [
+    ("historical", "not a historical pilot"),
+    ("unfrozen", "not a historical pilot"),
+    ("wrong manifest", "different frozen development manifest"),
+    ("missing", "requires --task-gate-input growth_table_path"),
+])
+def test_formal_working_set_gate_refuses_unfitted_or_mismatched_growth_inputs(
+        tmp_path, monkeypatch, capsys, case, message):
+    args = staged_development(tmp_path)
+    growth = formal_growth(tmp_path)
+    if case == "historical":
+        growth.write_bytes((ROOT / "role_b" / "growth-historical.json").read_bytes())
+    elif case == "unfrozen":
+        edit_json(growth, lambda value: value.update(manifest_frozen=False))
+    elif case == "wrong manifest":
+        edit_json(growth, lambda value: value.update(manifest_sha256="0" * 64))
+    extra = [] if case == "missing" else ["--task-gate-input", f"growth_table_path={growth}"]
+    with pytest.raises(SystemExit) as error:
+        build(monkeypatch, args, *extra)
+    assert error.value.code == 2
+    assert message in capsys.readouterr().err
+    assert not args["--out"].exists()
 
 
 def test_replayed_agent_config_matches_a_real_d_run():
