@@ -14,6 +14,8 @@ from pathlib import Path
 import pytest
 
 from agent.adaptive_k import AdaptiveKController
+from agent.open_loop import load_task_gate
+from agent.working_set_gate import WorkingSetGate
 from scripts import phase2_c_tuning_spec
 from scripts.phase2_aws_prepare import pins_toml
 from scripts.phase2_c_table import mock_evidence, render
@@ -79,7 +81,8 @@ def test_workload_is_a_development_matrix_on_c_manifests(tmp_path):
 
 # ---- C-3: the tuning spec derived from D's development spec ----
 
-STAND_IN_GATE = "agent.open_loop:make_trace"  # any git-tracked production callable, until A's gate lands
+TASK_GATE = "agent.working_set_gate:WorkingSetGate"  # A's production gate (role_d/role_a_handoff.md)
+ADAPTIVE_K = "agent.adaptive_k:AdaptiveKController"
 FAKE_HEAD = "a" * 40
 
 
@@ -117,7 +120,7 @@ def staged_development(tmp_path: Path) -> dict:
     design = make_design(spec, "development")
     out = development_out(tmp_path, design)
     return {"--development-spec": spec, "--development-out": out, "--baseline": baseline_evidence(tmp_path, design, out),
-            "--task-gate": STAND_IN_GATE, "--out": tmp_path / "tuning.toml"}
+            "--task-gate": TASK_GATE, "--out": tmp_path / "tuning.toml"}
 
 
 def build(monkeypatch, args: dict, *extra: str) -> int:
@@ -128,9 +131,9 @@ def build(monkeypatch, args: dict, *extra: str) -> int:
 
 def test_builder_changes_four_things_and_d_accepts_the_result(tmp_path, monkeypatch):
     args = staged_development(tmp_path)
-    growth = tmp_path / "growth.json"
-    growth.write_text("{}\n")
-    assert build(monkeypatch, args, "--task-gate-input", f"growth_table={growth}") == 0
+    growth = tmp_path / "growth.json"  # stands in for the development refit; A's gate loads it
+    growth.write_text((ROOT / "role_b" / "growth-historical.json").read_text())
+    assert build(monkeypatch, args, "--task-gate-input", f"growth_table_path={growth}") == 0
     baseline, out = args["--baseline"], args["--out"]
 
     source, derived = tomllib.loads(args["--development-spec"].read_text()), tomllib.loads(out.read_text())
@@ -141,8 +144,9 @@ def test_builder_changes_four_things_and_d_accepts_the_result(tmp_path, monkeypa
     assert derived["selections"] == {"baseline": {"path": str(baseline), "sha256": file_hash(baseline)}}  # 3
     gate, adaptive = derived["components"]["task_gate"], derived["components"]["adaptive_k"]  # 4
     assert gate["kind"] == adaptive["kind"] == "production"
-    assert gate["inputs"] == {"growth_table": {"path": str(growth), "sha256": file_hash(growth)}}
-    assert adaptive["factory"] == "agent.adaptive_k:AdaptiveKController" and adaptive["config"] == ADAPTIVE_K_CONFIG
+    assert gate["factory"] == TASK_GATE and gate["path"] == str(ROOT / "agent" / "working_set_gate.py")
+    assert gate["inputs"] == {"growth_table_path": {"path": str(growth), "sha256": file_hash(growth)}}
+    assert adaptive["factory"] == ADAPTIVE_K and adaptive["config"] == ADAPTIVE_K_CONFIG
     assert adaptive["path"] == str(ROOT / "agent" / "adaptive_k.py")
     # The frozen settings are B's code defaults, and they are all of B's settings outside the plan's grid.
     defaults = {name: p.default for name, p in inspect.signature(AdaptiveKController).parameters.items()}
@@ -164,11 +168,15 @@ def test_builder_changes_four_things_and_d_accepts_the_result(tmp_path, monkeypa
         assert (params["min_k"], params["max_k"], params["window_requests"]) == (1, 4, 20)
     assert replay_agent_config(tuning) == replay_agent_config(development)
 
-    # D's run-time component check passes, and B's controller accepts the exact config every job will pass it.
+    # D's run-time component check passes, and A's gate and B's controller accept the exact config every job
+    # passes them (the gate is built the way D's open-loop runner builds it).
     components = component_refs(tuning, tmp_path, {"agentgate"})
-    assert components["task_gate"]["config"] == {"growth_table": str(growth)}
+    assert components["task_gate"]["config"] == {"growth_table_path": str(growth)}
     for job in tuning["jobs"]:
-        _, scheduler = policy_args(job, components)
+        runner, scheduler = policy_args(job, components)
+        gate = load_task_gate(runner[runner.index("--task-gate") + 1],
+                              json.loads(runner[runner.index("--task-gate-config") + 1]))
+        assert isinstance(gate, WorkingSetGate) and gate.budget == job["parameters"]["working_set_budget"]
         options = json.loads(scheduler[scheduler.index("--adaptive-config") + 1])
         assert AdaptiveKController(**options).config == options
 
@@ -225,7 +233,7 @@ def test_builder_refuses_and_writes_nothing(tmp_path, monkeypatch, capsys, case,
     elif case == "missing gate module":
         args["--task-gate"] = "agent.no_such_module:Gate"
     elif case == "bad gate input":
-        extra = ["--task-gate-input", "growth_table"]
+        extra = ["--task-gate-input", "growth_table_path"]
     elif case == "out elsewhere":
         (tmp_path / "other").mkdir()
         args["--out"] = tmp_path / "other" / "tuning.toml"
@@ -246,7 +254,7 @@ def test_builder_keeps_an_existing_spec_and_needs_a_clean_pinned_checkout(tmp_pa
     template = tmp_path / "template.toml"
     template.write_text(WORKLOAD.read_text())
     with pytest.raises(ValueError, match="pinned development spec"):
-        phase2_c_tuning_spec.tuning_spec(template, args["--baseline"], STAND_IN_GATE, STAND_IN_GATE, {})
+        phase2_c_tuning_spec.tuning_spec(template, args["--baseline"], TASK_GATE, ADAPTIVE_K, {})
 
     def git(status):
         return lambda *argv: status if "status" in argv else FAKE_HEAD

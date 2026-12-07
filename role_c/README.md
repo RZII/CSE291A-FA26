@@ -128,13 +128,12 @@ uv run python -m scripts.phase2_c_table --mock --out "$TMPDIR/c2-mock" && cat "$
 
 # Phase 2 C-3：调参 runbook
 
-团队计划 §6、§8 成员 C 第 3 项：在开发集上跑 6 组，按 §6.3 选出一组，或者报告没有合格组。**还没跑。** B 已合进 main（b541c5d）。还缺：
+团队计划 §6、§8 成员 C 第 3 项：在开发集上跑 6 组，按 §6.3 选出一组，或者报告没有合格组。**还没跑。** B 已合进 main（b541c5d），A 的任务闸门 `agent.working_set_gate:WorkingSetGate` 也已在 main（629843d）。还缺：
 
 1. 审计批准；
 2. D 的开发集基线；
 3. 按开发集重新拟合的增长表；
-4. 按 D 接口接入的 A 任务闸门；
-5. 组里批准 GPU 预算（C-2 估约 7–12 h、$7–12）。
+4. 组里批准 GPU 预算（C-2 估约 7–12 h、$7–12）。
 
 ## 顺序
 
@@ -143,7 +142,7 @@ uv run python -m scripts.phase2_c_table --mock --out "$TMPDIR/c2-mock" && cat "$
 | 1 | 组里 | `role_c/audit.json` 里 `approved=true`（见上文"批准和交给 D"） | — |
 | 2 | D | 开发集 spec、结果目录、`baseline.json` | 1 |
 | 3 | B 或任何人 | 按开发集重新拟合的增长表 | 2 的事件日志 |
-| 4 | A | 满足 D `try_admit / release / observe` 接口的 `module:Factory` | — |
+| 4 | A | `agent.working_set_gate:WorkingSetGate`（已完成，见 [A 的交接说明](../role_d/role_a_handoff.md)） | — |
 | 5 | C | 调参 36 轮、选择证据、记录表 | 2、3、4 |
 
 `phase2_selection tuning` 会逐对比较调参和 D 的开发集运行，所以第 2 步到第 5 步之间以下几样都不能变：
@@ -192,13 +191,14 @@ uv run python -m scripts.phase2_growth --development-manifest role_c/development
 
 ```bash
 uv run python -m scripts.phase2_c_tuning_spec --development-spec "$D_DIR/development.toml" \
-  --development-out "$DEVELOPMENT_OUT" --baseline "$D_DIR/baseline.json" --task-gate "<A 的 module:Factory>" \
-  --task-gate-input "<A 的参数名>=$C_DIR/growth-development.json" --out "$D_DIR/tuning.toml"
+  --development-out "$DEVELOPMENT_OUT" --baseline "$D_DIR/baseline.json" \
+  --task-gate agent.working_set_gate:WorkingSetGate \
+  --task-gate-input "growth_table_path=$C_DIR/growth-development.json" --out "$D_DIR/tuning.toml"
 uv run python -m scripts.phase2_experiment plan --stage tuning --spec "$D_DIR/tuning.toml" \
   --plan "$C_DIR/tuning-plan.json"
 ```
 
-如果 A 的闸门不读增长表，去掉 `--task-gate-input`。
+A 的闸门构造时读第 3 步的增长表（参数名 `growth_table_path`），spec 用 sha256 锁定这份文件。闸门的预算不写进组件：每组的 `working_set_budget`（32768 / 49152 / 65536）由 D 的工具在运行时传给它。
 
 每次会话（第 N 次）记录授权并运行。`--resume` 会跳过已完成的轮，也可以加 `--arrival-rate light` 只跑一档：
 
@@ -264,9 +264,10 @@ uv run pytest -q tests/test_phase2_c_tuning.py -k changes_four --basetemp "$TMPD
   && cat "$TMPDIR"/c3-demo/test_builder*0/tuning.toml
 ```
 
-第二条命令用假 pins、假基线证据和一个假的开发集结果目录生成一份调参 spec。可以对照同目录下的 `development.toml` 看，它和 D 的 `prepare` 输出同样格式。A 的闸门还不存在，测试里用 main 上一个 git 跟踪的生产函数代替它的 factory。
+第二条命令用假 pins、假基线证据和一个假的开发集结果目录生成一份调参 spec。可以对照同目录下的 `development.toml` 看，它和 D 的 `prepare` 输出同样格式。组件用的是 A、B 真实的生产代码；增长表用 B 的历史试点表（`role_b/growth-historical.json`）代替第 3 步的开发集重新拟合结果。
 
 其他由测试确认的事：
+- A 的闸门按 D 的 runner 的方式（`agent.open_loop.load_task_gate`）用每一轮的实际参数构造，能成功构造，每组的 `working_set_budget` 都传到了闸门里。参数名写错（比如 `growth_table`）测试会失败。
 - B 的组件用的是真的 `AdaptiveKController`，6 组里每一轮传给它的配置它都接受。冻结的三个值就是 B 代码里的默认值，也是 B 在 6 组网格之外的全部参数。
 - 生成器重算 agent 配置的方式，和 D 的 `run` 在 B 的 AWS 试点里实际记录的一致（用 `results/part-b-aws-20261201` 的原始日志比对）。
 - 每种拒绝情况都有一个测试，并确认被拒绝时不会写出文件。
