@@ -24,7 +24,7 @@ from agent.phase2_clock import timestamp
 # 配置：执行数、等待容量、连接数是三个不同限制。默认值同原版，均可用命令行覆盖：
 #   python scheduler.py --k 4 --queue-capacity 256 --log logs/run_x/scheduler.jsonl
 argument_parser = argparse.ArgumentParser()
-argument_parser.add_argument("--k", type=int, default=2, help="固定并发 K")
+argument_parser.add_argument("--k", type=int, default=2, help="固定并发 K；自适应模式的初始 K")
 argument_parser.add_argument("--queue-capacity", type=int, default=8, help="等待队列容量，满了返回 429")
 argument_parser.add_argument("--max-connections", type=int, default=16, help="接收连接上限，满了返回 503")
 argument_parser.add_argument("--model-url", default="http://127.0.0.1:8080/v1/chat/completions")
@@ -208,39 +208,79 @@ class KVAdmission:
                 decision_seconds += time.monotonic() - decide_at
                 self.condition.wait(timeout=min(remaining, 0.5))
 
+    def controller_feedback(self, record):
+        """Snapshot admission state while the caller holds the condition lock."""
+        feedback = {key: record.get(key) for key in ("run_id", "task_id", "task_type", "agent_id", "request_id",
+                    "step", "status", "error", "policy_prompt_tokens",
+                    "policy_output_reservation_tokens", "policy_reservation_tokens")}
+        for key in ("cache_n", "prompt_n", "predicted_n", "context_overflow"):
+            feedback[key] = record.get("feedback", {}).get(key)
+        feedback["step_id"] = int(record["step"]) if record.get("step") else None
+        feedback.update(k_current=self.maximum_active, active_requests=len(self.active),
+                        requests_waiting=max(0, self.issued - self.next_ticket - len(self.cancelled)),
+                        active_tokens=(sum(self.active.values()) if None not in self.active.values() else None),
+                        request_budget_tokens=self.budget,
+                        queued_head_reservation_tokens=self.pending_reservations.get(self.next_ticket),
+                        dispatched=record.get("model_started_time") is not None,
+                        cancelled=(record["client_closed"].is_set() or record.get("status") == 499),
+                        overflow_already_reported=record.get("policy_overflow_signal") is not None,
+                        ts=timestamp())
+        return feedback
+
+    def apply_controller_decision(self, feedback, decision):
+        """Validate both immediate signals and terminal callbacks identically."""
+        next_k = decision["k_current"]
+        if type(next_k) is not int or not min_k <= next_k <= max_k:
+            raise ValueError("Adaptive K controller returned an out-of-range K")
+        if next_k != feedback["k_current"] and not decision.get("reason"):
+            raise ValueError("Adaptive K change needs a reason")
+        if decision.get("reason") is not None and not isinstance(decision["reason"], str):
+            raise ValueError("Adaptive K reason must be text or null")
+        window = decision.get("feedback_window_valid")
+        if window is not None and type(window) is not bool:
+            raise ValueError("feedback_window_valid must be boolean or null")
+        evidence = decision.get("feedback_window")
+        if evidence is not None:
+            if not isinstance(evidence, dict):
+                raise ValueError("feedback_window must be an object or null")
+            json.dumps(evidence, allow_nan=False)
+        self.maximum_active = next_k
+        return dict(policy_k_current=next_k, policy_k_previous=feedback["k_current"],
+                    policy_feedback_ts=feedback["ts"], policy_adjustment_reason=decision.get("reason"),
+                    policy_feedback_window_valid=window, policy_feedback_window=evidence)
+
+    def observe_overflow(self, record):
+        """Reduce future admissions immediately without releasing this request."""
+        callback = getattr(adaptive, "on_context_overflow", None)
+        if not callable(callback):
+            return  # Existing third-party adapters still receive terminal feedback.
+        with self.condition:
+            if record.get("policy_overflow_signal") is not None or record.get("policy_overflow_signal_failed"):
+                return
+            started = time.monotonic()
+            try:
+                feedback = self.controller_feedback(record)
+                decision = callback(feedback)
+                self.apply_controller_decision(feedback, decision)
+                record["policy_overflow_signal"] = {"feedback": feedback, "decision": decision,
+                                                     "duration_ms": (time.monotonic() - started) * 1000}
+            except Exception as error:
+                record["policy_controller_error"] = f"{type(error).__name__}: {error}"
+                record["policy_overflow_signal_failed"] = True
+                request_record_error.set()
+            self.condition.notify_all()
+
     def release(self, ticket, record=None):
         with self.condition:
             self.active.pop(ticket, None)
             self.pending_reservations.pop(ticket, None)
             if adaptive is not None and record is not None:
                 started = time.monotonic()
-                k_before = self.maximum_active
                 try:
-                    feedback = {key: record.get(key) for key in ("run_id", "task_id", "task_type", "agent_id", "request_id",
-                                "step", "status", "error", "policy_prompt_tokens",
-                                "policy_output_reservation_tokens", "policy_reservation_tokens")}
-                    for key in ("cache_n", "prompt_n", "predicted_n", "context_overflow"):
-                        feedback[key] = record.get("feedback", {}).get(key)
-                    feedback["step_id"] = int(record["step"]) if record.get("step") else None
-                    feedback.update(k_current=k_before, active_requests=len(self.active),
-                                    requests_waiting=max(0, self.issued - self.next_ticket - len(self.cancelled)),
-                                    active_tokens=(sum(self.active.values()) if None not in self.active.values() else None),
-                                    request_budget_tokens=self.budget,
-                                    queued_head_reservation_tokens=self.pending_reservations.get(self.next_ticket),
-                                    ts=timestamp())
+                    feedback = self.controller_feedback(record)
+                    record["policy_feedback"] = feedback
                     decision = adaptive.on_request_end(feedback)
-                    next_k = decision["k_current"]
-                    if type(next_k) is not int or not min_k <= next_k <= max_k:
-                        raise ValueError("Adaptive K controller returned an out-of-range K")
-                    if next_k != k_before and not decision.get("reason"):
-                        raise ValueError("Adaptive K change needs a reason")
-                    window = decision.get("feedback_window_valid")
-                    if window is not None and type(window) is not bool:
-                        raise ValueError("feedback_window_valid must be boolean or null")
-                    record.update(policy_k_current=next_k, policy_k_previous=k_before, policy_feedback_ts=feedback["ts"],
-                                  policy_adjustment_reason=decision.get("reason"),
-                                  policy_feedback_window_valid=window)
-                    self.maximum_active = next_k
+                    record.update(self.apply_controller_decision(feedback, decision))
                 except Exception as error:
                     # Keep draining and mark the artifact invalid in Phase 2 audit.
                     record["policy_controller_error"] = f"{type(error).__name__}: {error}"
@@ -339,10 +379,13 @@ def observe_backend(record, raw):
                 feedback[key] = timings[key]
     error = event.get("error")
     if isinstance(error, dict):
-        feedback["context_overflow"] = ("exceed_context_size" in str(error)
-                                            or "context size has been exceeded" in str(error).lower())
+        feedback["context_overflow"] = (feedback.get("context_overflow") is True
+                                       or "exceed_context_size" in str(error)
+                                       or "context size has been exceeded" in str(error).lower())
     elif timings:
         feedback.setdefault("context_overflow", False)
+    if feedback.get("context_overflow") is True:
+        kv_admission.observe_overflow(record)
 
 
 def stream_model(request_record):
@@ -581,6 +624,8 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         except OSError as error:
             # Agent 断开，或模型超过 network_timeout_seconds 没有新数据（TimeoutError 也是 OSError）
             request_record["error"] = "stream_interrupted: " + str(error)
+            if isinstance(error, (BrokenPipeError, ConnectionResetError)):
+                request_record["client_closed"].set()
         finally:
             # ==================== 附加：流式模型耗时 开始 ====================
             request_record["model_request_ms"] = (time.monotonic() - request_record["model_started_time"]) * 1000
