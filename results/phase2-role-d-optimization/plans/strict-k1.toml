@@ -1,0 +1,79 @@
+seed = 291
+order_seed = 2026
+repeats = 3
+kv_budgets = [49152, 65536]
+kv_margins = [256]
+kv_headrooms = [0.9]
+
+[scenario.mixed-light]
+mix = "mixed"
+arrival_rate = "light"
+interval_s = 45.0
+gsm8k = 5
+hotpotqa = 5
+longqa = 10
+
+[scenario.mixed-queued]
+mix = "mixed"
+arrival_rate = "queued"
+interval_s = 3.0
+gsm8k = 5
+hotpotqa = 5
+longqa = 10
+
+[split.development]
+path = "/home/ec2-user/phase2-development-6aa1230/repo/role_c/development.json"
+sha256 = "e77e5d7c9b97f99fc4e6278d4b45d4dc1aa53d899ec8d334bfe4d9d8486ee0f6"
+
+[split.audit]
+path = "/home/ec2-user/phase2-development-6aa1230/effective-audit.json"
+sha256 = "ce211f7ef7839ab295c94c960ff2b062dd98404d2497088446b47b8d9f7cf076"
+
+[pins]
+project_commit = "3892e036a5eea0fe8f20237e5a98c4260c114b84"
+llama_commit = "620d2225cc436ab0b001e3200e590e3b286ef9ab"
+model_sha256 = "260b5b5b6ad73e44df81a43ea1f5c11c37007b6bac18eb3cd2016e8667c19662"
+server_sha256 = "d33771e07ec5718b01247fffdb77d0220a9db4013788c3df539a95df1752626a"
+gpu_name = "NVIDIA L4"
+gpu_memory_mib = 23034
+driver_version = "595.112.07"
+machine_class = "g6.2xlarge"
+image_id = "ami-09096559adca08411"
+runtime_artifacts = [{ path = "/home/ec2-user/llama.cpp/build/bin/libggml-base.so.0.27.0", sha256 = "8059960cdf9fb7fe736a2b25b4c4d1d808a8b46e5e7e641632470eb0e7f0e002" }, { path = "/home/ec2-user/llama.cpp/build/bin/libggml-cpu.so.0.27.0", sha256 = "13d6ed8554571a4d7aa41adefdc3d3dc95bc1342e6ad99657090cac68be2b1d1" }, { path = "/home/ec2-user/llama.cpp/build/bin/libggml-cuda.so.0.27.0", sha256 = "27fd00b5b56da9fe8f18fc53be895b7601a5da7eaff80bc35da7c6960e65f072" }, { path = "/home/ec2-user/llama.cpp/build/bin/libggml.so.0.27.0", sha256 = "c9839cafd4c9cb0533d3a70f1702e24a0d0344501d563a6639dbd4e74d162d7d" }, { path = "/home/ec2-user/llama.cpp/build/bin/libllama-common.so.0.7.0", sha256 = "eaff43c1804c9913d59dc788159c2c2286853ab846cf3fe483a8525f66750b94" }, { path = "/home/ec2-user/llama.cpp/build/bin/libllama-server-impl.so", sha256 = "5ff37d544eeb66c9807cadd17a6f2036df048d18513e7d8b440a8df962bebed7" }, { path = "/home/ec2-user/llama.cpp/build/bin/libllama.so.0.7.0", sha256 = "71f293e3aeddb2208c683efa91c667c1516ba3abb306beaff2d75151e36c54f9" }, { path = "/home/ec2-user/llama.cpp/build/bin/libmtmd.so.0.7.0", sha256 = "b093d5c2828a385e5a17ccf8c61c076238bf4d9bcf12d18938d101f688e09052" }]
+
+[pins.cmake_cache]
+path = "/home/ec2-user/llama.cpp/build/CMakeCache.txt"
+sha256 = "5a23bba656d8da006aa38f638cec32657e7e8b307edd083bffa73357095e9378"
+
+[selections.baseline]
+path = "/home/ec2-user/phase2-development-6aa1230/baseline.json"
+sha256 = "72b3481a1afbc0673668988d06ba9dc1b88fc93b89016a11235ed6600872f884"
+
+[components.task_gate]
+kind = "production"
+factory = "agent.working_set_gate:WorkingSetGate"
+path = "/home/ec2-user/phase2-development-6aa1230/k1-code-audit-fix/agent/working_set_gate.py"
+sha256 = "a7ed2e651d523de8170108f3389b5c14541a9f79a11f5c4998eac50de52ce026"
+
+[components.task_gate.inputs.growth_table_path]
+path = "/home/ec2-user/phase2-development-6aa1230/k1-code-audit-fix/role_b/growth-development.json"
+sha256 = "6d4723a06af0477a701c09518a66d9474230401cf97bee7036d6f691fb5ca4b8"
+
+[components.adaptive_k]
+kind = "production"
+factory = "agent.adaptive_k:AdaptiveKController"
+path = "/home/ec2-user/phase2-development-6aa1230/k1-code-audit-fix/agent/adaptive_k.py"
+sha256 = "4e1806d5c3d20d796f87fb6c5b16ff4af13c2180cc1858c7906a763fdc1268b2"
+
+[components.adaptive_k.config]
+long_context_tokens = 8192
+min_long_samples = 5
+consecutive_windows = 2
+
+[k_diagnostic]
+profile = "agentgate-b65536-r2"
+max_k = [1]
+
+[k_diagnostic.original_plan]
+path = "/home/ec2-user/phase2-development-6aa1230/tuning-delivery-0377dae/tuning-plan.json"
+sha256 = "98097c55f038593af133f354247878072f2bbef2f162bc631b8c2d090b03b676"

@@ -1,0 +1,963 @@
+{
+  "design_sha256": "ec1b33af31a8fa08d26419e11293b5c161f98d7b38190f89b36b745bc965e62e",
+  "design": {
+    "schema_version": 1,
+    "stage": "k-diagnostic",
+    "mode": "gpu",
+    "repeats": 3,
+    "partition": "development",
+    "resource": {
+      "ctx": 65536,
+      "np": 8,
+      "cache_ram": 8192,
+      "ngl": 99,
+      "kv_offload": true,
+      "fit": "off",
+      "lv": 4,
+      "agents": 16,
+      "task_queue_capacity": 64,
+      "request_queue_capacity": 64,
+      "request_connections": 128,
+      "request_queue_timeout_s": 600.0,
+      "network_timeout_s": 600.0,
+      "memory_interval_s": 0.5,
+      "drain_timeout_s": 60.0,
+      "cooldown_s": 10.0,
+      "arrival_lag_limit_s": 0.5
+    },
+    "agent": {
+      "agent.max_steps": 16,
+      "agent.task_timeout_s": 600,
+      "tasks.response_length": "short",
+      "tools.python_delay_s": 3.0,
+      "tools.search_delay_s": 3.0,
+      "llm.cache_prompt": true
+    },
+    "pins": {
+      "project_commit": "76e52d701f2a1ec0fa1b56cd3424652e68602b93",
+      "llama_commit": "620d2225cc436ab0b001e3200e590e3b286ef9ab",
+      "model_sha256": "260b5b5b6ad73e44df81a43ea1f5c11c37007b6bac18eb3cd2016e8667c19662",
+      "server_sha256": "d33771e07ec5718b01247fffdb77d0220a9db4013788c3df539a95df1752626a",
+      "gpu_name": "NVIDIA L4",
+      "gpu_memory_mib": 23034,
+      "driver_version": "595.112.07",
+      "machine_class": "g6.2xlarge",
+      "image_id": "ami-09096559adca08411",
+      "runtime_artifacts": [
+        {
+          "path": "/home/ec2-user/llama.cpp/build/bin/libggml-base.so.0.27.0",
+          "sha256": "8059960cdf9fb7fe736a2b25b4c4d1d808a8b46e5e7e641632470eb0e7f0e002"
+        },
+        {
+          "path": "/home/ec2-user/llama.cpp/build/bin/libggml-cpu.so.0.27.0",
+          "sha256": "13d6ed8554571a4d7aa41adefdc3d3dc95bc1342e6ad99657090cac68be2b1d1"
+        },
+        {
+          "path": "/home/ec2-user/llama.cpp/build/bin/libggml-cuda.so.0.27.0",
+          "sha256": "27fd00b5b56da9fe8f18fc53be895b7601a5da7eaff80bc35da7c6960e65f072"
+        },
+        {
+          "path": "/home/ec2-user/llama.cpp/build/bin/libggml.so.0.27.0",
+          "sha256": "c9839cafd4c9cb0533d3a70f1702e24a0d0344501d563a6639dbd4e74d162d7d"
+        },
+        {
+          "path": "/home/ec2-user/llama.cpp/build/bin/libllama-common.so.0.7.0",
+          "sha256": "eaff43c1804c9913d59dc788159c2c2286853ab846cf3fe483a8525f66750b94"
+        },
+        {
+          "path": "/home/ec2-user/llama.cpp/build/bin/libllama-server-impl.so",
+          "sha256": "5ff37d544eeb66c9807cadd17a6f2036df048d18513e7d8b440a8df962bebed7"
+        },
+        {
+          "path": "/home/ec2-user/llama.cpp/build/bin/libllama.so.0.7.0",
+          "sha256": "71f293e3aeddb2208c683efa91c667c1516ba3abb306beaff2d75151e36c54f9"
+        },
+        {
+          "path": "/home/ec2-user/llama.cpp/build/bin/libmtmd.so.0.7.0",
+          "sha256": "b093d5c2828a385e5a17ccf8c61c076238bf4d9bcf12d18938d101f688e09052"
+        }
+      ],
+      "cmake_cache": {
+        "path": "/home/ec2-user/llama.cpp/build/CMakeCache.txt",
+        "sha256": "5a23bba656d8da006aa38f638cec32657e7e8b307edd083bffa73357095e9378"
+      }
+    },
+    "components": {
+      "task_gate": {
+        "kind": "production",
+        "factory": "agent.elastic_working_set_gate:ElasticWorkingSetGate",
+        "path": "/home/ec2-user/phase2-development-6aa1230/elastic-code-76e52d7/agent/elastic_working_set_gate.py",
+        "sha256": "7a0c0e7a7c67c989688f8c3ed887245b252ae1b129354c894f3b357bd9378fe1",
+        "inputs": {
+          "growth_table_path": {
+            "path": "/home/ec2-user/phase2-development-6aa1230/elastic-code-76e52d7/role_b/growth-development.json",
+            "sha256": "6d4723a06af0477a701c09518a66d9474230401cf97bee7036d6f691fb5ca4b8"
+          }
+        }
+      },
+      "adaptive_k": {
+        "kind": "production",
+        "factory": "agent.adaptive_k:AdaptiveKController",
+        "path": "/home/ec2-user/phase2-development-6aa1230/elastic-code-76e52d7/agent/adaptive_k.py",
+        "sha256": "4e1806d5c3d20d796f87fb6c5b16ff4af13c2180cc1858c7906a763fdc1268b2",
+        "config": {
+          "long_context_tokens": 8192,
+          "min_long_samples": 5,
+          "consecutive_windows": 2
+        }
+      }
+    },
+    "split": {
+      "development": {
+        "path": "/home/ec2-user/phase2-development-6aa1230/repo/role_c/development.json",
+        "sha256": "e77e5d7c9b97f99fc4e6278d4b45d4dc1aa53d899ec8d334bfe4d9d8486ee0f6"
+      },
+      "audit": {
+        "path": "/home/ec2-user/phase2-development-6aa1230/effective-audit.json",
+        "sha256": "ce211f7ef7839ab295c94c960ff2b062dd98404d2497088446b47b8d9f7cf076"
+      }
+    },
+    "selections": {
+      "baseline": {
+        "path": "/home/ec2-user/phase2-development-6aa1230/baseline.json",
+        "sha256": "72b3481a1afbc0673668988d06ba9dc1b88fc93b89016a11235ed6600872f884"
+      }
+    },
+    "scenarios": {
+      "mixed-light": {
+        "mix": "mixed",
+        "arrival_rate": "light",
+        "interval_s": 45.0,
+        "gsm8k": 5,
+        "hotpotqa": 5,
+        "longqa": 10
+      },
+      "mixed-queued": {
+        "mix": "mixed",
+        "arrival_rate": "queued",
+        "interval_s": 3.0,
+        "gsm8k": 5,
+        "hotpotqa": 5,
+        "longqa": 10
+      }
+    },
+    "seed": 291,
+    "order_seed": 2026,
+    "repeat_decision": null,
+    "data_sha256": {
+      "gsm8k_50.jsonl": "5c6eabe3b8203c03d6b2f6e15a7e2bf0917900b7c331b6e78b516f46189138dd",
+      "hotpotqa_50.jsonl": "e998e11e59f7c7969b40cecf264d6bd0d6952e196edbc03907a78d8511b31dbe",
+      "longqa_50.jsonl": "b2e73d4a4f3c392462d08b623a5c36f4e7dd4178bfb3a4f00ebc59d026f13a20",
+      "hotpotqa_corpus.jsonl": "30d89f4037956cc2f91d568d2ac5946e9bf41ad90bba745b9cd3034b5cf27e95"
+    },
+    "traces": {
+      "mixed-light-r0": {
+        "version": 1,
+        "seed": 291,
+        "tasks": [
+          {
+            "task_id": "gsm8k-test-1280",
+            "task_type": "gsm8k",
+            "arrival_s": 0.0
+          },
+          {
+            "task_id": "hotpotqa-5a8b56d655429949d91db557",
+            "task_type": "hotpotqa",
+            "arrival_s": 45.0
+          },
+          {
+            "task_id": "longqa-77a3188a3b97619e1661cc289bb1a951308223219592696b",
+            "task_type": "longqa",
+            "arrival_s": 90.0
+          },
+          {
+            "task_id": "longqa-98bf7e9946e86278d6d2b938d751861981c5fe14c356ea68",
+            "task_type": "longqa",
+            "arrival_s": 135.0
+          },
+          {
+            "task_id": "gsm8k-test-1010",
+            "task_type": "gsm8k",
+            "arrival_s": 180.0
+          },
+          {
+            "task_id": "longqa-26a5366c80c3a569c474a3990f3383beb125d34149e8ed3e",
+            "task_type": "longqa",
+            "arrival_s": 225.0
+          },
+          {
+            "task_id": "longqa-666b2401378aceb59c9a4d6cc75b006f7c6af8a00c7d6f19",
+            "task_type": "longqa",
+            "arrival_s": 270.0
+          },
+          {
+            "task_id": "gsm8k-test-0285",
+            "task_type": "gsm8k",
+            "arrival_s": 315.0
+          },
+          {
+            "task_id": "hotpotqa-5ade99ad554299728e26c75d",
+            "task_type": "hotpotqa",
+            "arrival_s": 360.0
+          },
+          {
+            "task_id": "longqa-75f3798af3596cffefe8b932a00b1976f3f25fa0f42089fc",
+            "task_type": "longqa",
+            "arrival_s": 405.0
+          },
+          {
+            "task_id": "hotpotqa-5ab4da5b55429942dd415f96",
+            "task_type": "hotpotqa",
+            "arrival_s": 450.0
+          },
+          {
+            "task_id": "longqa-4b0f3138abafd9fe2f3a16c3b2ffd55199bc3771070b5cd9",
+            "task_type": "longqa",
+            "arrival_s": 495.0
+          },
+          {
+            "task_id": "longqa-d18fde9d0b8da2a2febb67a679847ee4ee3259e85a9565f4",
+            "task_type": "longqa",
+            "arrival_s": 540.0
+          },
+          {
+            "task_id": "gsm8k-test-0733",
+            "task_type": "gsm8k",
+            "arrival_s": 585.0
+          },
+          {
+            "task_id": "longqa-139d2fcf8763003414ebd0187eb30b94930de13c4ab754a0",
+            "task_type": "longqa",
+            "arrival_s": 630.0
+          },
+          {
+            "task_id": "longqa-220230ff5154e6f0ccad63965d06ce69a9226bd72cc32fa4",
+            "task_type": "longqa",
+            "arrival_s": 675.0
+          },
+          {
+            "task_id": "hotpotqa-5a8f0986554299458435d535",
+            "task_type": "hotpotqa",
+            "arrival_s": 720.0
+          },
+          {
+            "task_id": "hotpotqa-5a861c0d5542994775f606f7",
+            "task_type": "hotpotqa",
+            "arrival_s": 765.0
+          },
+          {
+            "task_id": "longqa-ed6c85899d2a29f6dc8e02ba62bc8f1b1043a8c135fdd132",
+            "task_type": "longqa",
+            "arrival_s": 810.0
+          },
+          {
+            "task_id": "gsm8k-test-1067",
+            "task_type": "gsm8k",
+            "arrival_s": 855.0
+          }
+        ],
+        "trace_sha256": "16f3ec4d092ce69a941b09ca07b0bc212c117d09c772718c1578544022918440"
+      },
+      "mixed-light-r1": {
+        "version": 1,
+        "seed": 291,
+        "tasks": [
+          {
+            "task_id": "gsm8k-test-1280",
+            "task_type": "gsm8k",
+            "arrival_s": 0.0
+          },
+          {
+            "task_id": "hotpotqa-5a8b56d655429949d91db557",
+            "task_type": "hotpotqa",
+            "arrival_s": 45.0
+          },
+          {
+            "task_id": "longqa-77a3188a3b97619e1661cc289bb1a951308223219592696b",
+            "task_type": "longqa",
+            "arrival_s": 90.0
+          },
+          {
+            "task_id": "longqa-98bf7e9946e86278d6d2b938d751861981c5fe14c356ea68",
+            "task_type": "longqa",
+            "arrival_s": 135.0
+          },
+          {
+            "task_id": "gsm8k-test-1010",
+            "task_type": "gsm8k",
+            "arrival_s": 180.0
+          },
+          {
+            "task_id": "longqa-26a5366c80c3a569c474a3990f3383beb125d34149e8ed3e",
+            "task_type": "longqa",
+            "arrival_s": 225.0
+          },
+          {
+            "task_id": "longqa-666b2401378aceb59c9a4d6cc75b006f7c6af8a00c7d6f19",
+            "task_type": "longqa",
+            "arrival_s": 270.0
+          },
+          {
+            "task_id": "gsm8k-test-0285",
+            "task_type": "gsm8k",
+            "arrival_s": 315.0
+          },
+          {
+            "task_id": "hotpotqa-5ade99ad554299728e26c75d",
+            "task_type": "hotpotqa",
+            "arrival_s": 360.0
+          },
+          {
+            "task_id": "longqa-75f3798af3596cffefe8b932a00b1976f3f25fa0f42089fc",
+            "task_type": "longqa",
+            "arrival_s": 405.0
+          },
+          {
+            "task_id": "hotpotqa-5ab4da5b55429942dd415f96",
+            "task_type": "hotpotqa",
+            "arrival_s": 450.0
+          },
+          {
+            "task_id": "longqa-4b0f3138abafd9fe2f3a16c3b2ffd55199bc3771070b5cd9",
+            "task_type": "longqa",
+            "arrival_s": 495.0
+          },
+          {
+            "task_id": "longqa-d18fde9d0b8da2a2febb67a679847ee4ee3259e85a9565f4",
+            "task_type": "longqa",
+            "arrival_s": 540.0
+          },
+          {
+            "task_id": "gsm8k-test-0733",
+            "task_type": "gsm8k",
+            "arrival_s": 585.0
+          },
+          {
+            "task_id": "longqa-139d2fcf8763003414ebd0187eb30b94930de13c4ab754a0",
+            "task_type": "longqa",
+            "arrival_s": 630.0
+          },
+          {
+            "task_id": "longqa-220230ff5154e6f0ccad63965d06ce69a9226bd72cc32fa4",
+            "task_type": "longqa",
+            "arrival_s": 675.0
+          },
+          {
+            "task_id": "hotpotqa-5a8f0986554299458435d535",
+            "task_type": "hotpotqa",
+            "arrival_s": 720.0
+          },
+          {
+            "task_id": "hotpotqa-5a861c0d5542994775f606f7",
+            "task_type": "hotpotqa",
+            "arrival_s": 765.0
+          },
+          {
+            "task_id": "longqa-ed6c85899d2a29f6dc8e02ba62bc8f1b1043a8c135fdd132",
+            "task_type": "longqa",
+            "arrival_s": 810.0
+          },
+          {
+            "task_id": "gsm8k-test-1067",
+            "task_type": "gsm8k",
+            "arrival_s": 855.0
+          }
+        ],
+        "trace_sha256": "16f3ec4d092ce69a941b09ca07b0bc212c117d09c772718c1578544022918440"
+      },
+      "mixed-light-r2": {
+        "version": 1,
+        "seed": 291,
+        "tasks": [
+          {
+            "task_id": "gsm8k-test-1280",
+            "task_type": "gsm8k",
+            "arrival_s": 0.0
+          },
+          {
+            "task_id": "hotpotqa-5a8b56d655429949d91db557",
+            "task_type": "hotpotqa",
+            "arrival_s": 45.0
+          },
+          {
+            "task_id": "longqa-77a3188a3b97619e1661cc289bb1a951308223219592696b",
+            "task_type": "longqa",
+            "arrival_s": 90.0
+          },
+          {
+            "task_id": "longqa-98bf7e9946e86278d6d2b938d751861981c5fe14c356ea68",
+            "task_type": "longqa",
+            "arrival_s": 135.0
+          },
+          {
+            "task_id": "gsm8k-test-1010",
+            "task_type": "gsm8k",
+            "arrival_s": 180.0
+          },
+          {
+            "task_id": "longqa-26a5366c80c3a569c474a3990f3383beb125d34149e8ed3e",
+            "task_type": "longqa",
+            "arrival_s": 225.0
+          },
+          {
+            "task_id": "longqa-666b2401378aceb59c9a4d6cc75b006f7c6af8a00c7d6f19",
+            "task_type": "longqa",
+            "arrival_s": 270.0
+          },
+          {
+            "task_id": "gsm8k-test-0285",
+            "task_type": "gsm8k",
+            "arrival_s": 315.0
+          },
+          {
+            "task_id": "hotpotqa-5ade99ad554299728e26c75d",
+            "task_type": "hotpotqa",
+            "arrival_s": 360.0
+          },
+          {
+            "task_id": "longqa-75f3798af3596cffefe8b932a00b1976f3f25fa0f42089fc",
+            "task_type": "longqa",
+            "arrival_s": 405.0
+          },
+          {
+            "task_id": "hotpotqa-5ab4da5b55429942dd415f96",
+            "task_type": "hotpotqa",
+            "arrival_s": 450.0
+          },
+          {
+            "task_id": "longqa-4b0f3138abafd9fe2f3a16c3b2ffd55199bc3771070b5cd9",
+            "task_type": "longqa",
+            "arrival_s": 495.0
+          },
+          {
+            "task_id": "longqa-d18fde9d0b8da2a2febb67a679847ee4ee3259e85a9565f4",
+            "task_type": "longqa",
+            "arrival_s": 540.0
+          },
+          {
+            "task_id": "gsm8k-test-0733",
+            "task_type": "gsm8k",
+            "arrival_s": 585.0
+          },
+          {
+            "task_id": "longqa-139d2fcf8763003414ebd0187eb30b94930de13c4ab754a0",
+            "task_type": "longqa",
+            "arrival_s": 630.0
+          },
+          {
+            "task_id": "longqa-220230ff5154e6f0ccad63965d06ce69a9226bd72cc32fa4",
+            "task_type": "longqa",
+            "arrival_s": 675.0
+          },
+          {
+            "task_id": "hotpotqa-5a8f0986554299458435d535",
+            "task_type": "hotpotqa",
+            "arrival_s": 720.0
+          },
+          {
+            "task_id": "hotpotqa-5a861c0d5542994775f606f7",
+            "task_type": "hotpotqa",
+            "arrival_s": 765.0
+          },
+          {
+            "task_id": "longqa-ed6c85899d2a29f6dc8e02ba62bc8f1b1043a8c135fdd132",
+            "task_type": "longqa",
+            "arrival_s": 810.0
+          },
+          {
+            "task_id": "gsm8k-test-1067",
+            "task_type": "gsm8k",
+            "arrival_s": 855.0
+          }
+        ],
+        "trace_sha256": "16f3ec4d092ce69a941b09ca07b0bc212c117d09c772718c1578544022918440"
+      },
+      "mixed-queued-r0": {
+        "version": 1,
+        "seed": 291,
+        "tasks": [
+          {
+            "task_id": "gsm8k-test-1280",
+            "task_type": "gsm8k",
+            "arrival_s": 0.0
+          },
+          {
+            "task_id": "hotpotqa-5a8b56d655429949d91db557",
+            "task_type": "hotpotqa",
+            "arrival_s": 3.0
+          },
+          {
+            "task_id": "longqa-77a3188a3b97619e1661cc289bb1a951308223219592696b",
+            "task_type": "longqa",
+            "arrival_s": 6.0
+          },
+          {
+            "task_id": "longqa-98bf7e9946e86278d6d2b938d751861981c5fe14c356ea68",
+            "task_type": "longqa",
+            "arrival_s": 9.0
+          },
+          {
+            "task_id": "gsm8k-test-1010",
+            "task_type": "gsm8k",
+            "arrival_s": 12.0
+          },
+          {
+            "task_id": "longqa-26a5366c80c3a569c474a3990f3383beb125d34149e8ed3e",
+            "task_type": "longqa",
+            "arrival_s": 15.0
+          },
+          {
+            "task_id": "longqa-666b2401378aceb59c9a4d6cc75b006f7c6af8a00c7d6f19",
+            "task_type": "longqa",
+            "arrival_s": 18.0
+          },
+          {
+            "task_id": "gsm8k-test-0285",
+            "task_type": "gsm8k",
+            "arrival_s": 21.0
+          },
+          {
+            "task_id": "hotpotqa-5ade99ad554299728e26c75d",
+            "task_type": "hotpotqa",
+            "arrival_s": 24.0
+          },
+          {
+            "task_id": "longqa-75f3798af3596cffefe8b932a00b1976f3f25fa0f42089fc",
+            "task_type": "longqa",
+            "arrival_s": 27.0
+          },
+          {
+            "task_id": "hotpotqa-5ab4da5b55429942dd415f96",
+            "task_type": "hotpotqa",
+            "arrival_s": 30.0
+          },
+          {
+            "task_id": "longqa-4b0f3138abafd9fe2f3a16c3b2ffd55199bc3771070b5cd9",
+            "task_type": "longqa",
+            "arrival_s": 33.0
+          },
+          {
+            "task_id": "longqa-d18fde9d0b8da2a2febb67a679847ee4ee3259e85a9565f4",
+            "task_type": "longqa",
+            "arrival_s": 36.0
+          },
+          {
+            "task_id": "gsm8k-test-0733",
+            "task_type": "gsm8k",
+            "arrival_s": 39.0
+          },
+          {
+            "task_id": "longqa-139d2fcf8763003414ebd0187eb30b94930de13c4ab754a0",
+            "task_type": "longqa",
+            "arrival_s": 42.0
+          },
+          {
+            "task_id": "longqa-220230ff5154e6f0ccad63965d06ce69a9226bd72cc32fa4",
+            "task_type": "longqa",
+            "arrival_s": 45.0
+          },
+          {
+            "task_id": "hotpotqa-5a8f0986554299458435d535",
+            "task_type": "hotpotqa",
+            "arrival_s": 48.0
+          },
+          {
+            "task_id": "hotpotqa-5a861c0d5542994775f606f7",
+            "task_type": "hotpotqa",
+            "arrival_s": 51.0
+          },
+          {
+            "task_id": "longqa-ed6c85899d2a29f6dc8e02ba62bc8f1b1043a8c135fdd132",
+            "task_type": "longqa",
+            "arrival_s": 54.0
+          },
+          {
+            "task_id": "gsm8k-test-1067",
+            "task_type": "gsm8k",
+            "arrival_s": 57.0
+          }
+        ],
+        "trace_sha256": "259178b53ee0c64b30eb26cbd3f26400af5d3a6b1c23a27810dc7babb66a4e82"
+      },
+      "mixed-queued-r1": {
+        "version": 1,
+        "seed": 291,
+        "tasks": [
+          {
+            "task_id": "gsm8k-test-1280",
+            "task_type": "gsm8k",
+            "arrival_s": 0.0
+          },
+          {
+            "task_id": "hotpotqa-5a8b56d655429949d91db557",
+            "task_type": "hotpotqa",
+            "arrival_s": 3.0
+          },
+          {
+            "task_id": "longqa-77a3188a3b97619e1661cc289bb1a951308223219592696b",
+            "task_type": "longqa",
+            "arrival_s": 6.0
+          },
+          {
+            "task_id": "longqa-98bf7e9946e86278d6d2b938d751861981c5fe14c356ea68",
+            "task_type": "longqa",
+            "arrival_s": 9.0
+          },
+          {
+            "task_id": "gsm8k-test-1010",
+            "task_type": "gsm8k",
+            "arrival_s": 12.0
+          },
+          {
+            "task_id": "longqa-26a5366c80c3a569c474a3990f3383beb125d34149e8ed3e",
+            "task_type": "longqa",
+            "arrival_s": 15.0
+          },
+          {
+            "task_id": "longqa-666b2401378aceb59c9a4d6cc75b006f7c6af8a00c7d6f19",
+            "task_type": "longqa",
+            "arrival_s": 18.0
+          },
+          {
+            "task_id": "gsm8k-test-0285",
+            "task_type": "gsm8k",
+            "arrival_s": 21.0
+          },
+          {
+            "task_id": "hotpotqa-5ade99ad554299728e26c75d",
+            "task_type": "hotpotqa",
+            "arrival_s": 24.0
+          },
+          {
+            "task_id": "longqa-75f3798af3596cffefe8b932a00b1976f3f25fa0f42089fc",
+            "task_type": "longqa",
+            "arrival_s": 27.0
+          },
+          {
+            "task_id": "hotpotqa-5ab4da5b55429942dd415f96",
+            "task_type": "hotpotqa",
+            "arrival_s": 30.0
+          },
+          {
+            "task_id": "longqa-4b0f3138abafd9fe2f3a16c3b2ffd55199bc3771070b5cd9",
+            "task_type": "longqa",
+            "arrival_s": 33.0
+          },
+          {
+            "task_id": "longqa-d18fde9d0b8da2a2febb67a679847ee4ee3259e85a9565f4",
+            "task_type": "longqa",
+            "arrival_s": 36.0
+          },
+          {
+            "task_id": "gsm8k-test-0733",
+            "task_type": "gsm8k",
+            "arrival_s": 39.0
+          },
+          {
+            "task_id": "longqa-139d2fcf8763003414ebd0187eb30b94930de13c4ab754a0",
+            "task_type": "longqa",
+            "arrival_s": 42.0
+          },
+          {
+            "task_id": "longqa-220230ff5154e6f0ccad63965d06ce69a9226bd72cc32fa4",
+            "task_type": "longqa",
+            "arrival_s": 45.0
+          },
+          {
+            "task_id": "hotpotqa-5a8f0986554299458435d535",
+            "task_type": "hotpotqa",
+            "arrival_s": 48.0
+          },
+          {
+            "task_id": "hotpotqa-5a861c0d5542994775f606f7",
+            "task_type": "hotpotqa",
+            "arrival_s": 51.0
+          },
+          {
+            "task_id": "longqa-ed6c85899d2a29f6dc8e02ba62bc8f1b1043a8c135fdd132",
+            "task_type": "longqa",
+            "arrival_s": 54.0
+          },
+          {
+            "task_id": "gsm8k-test-1067",
+            "task_type": "gsm8k",
+            "arrival_s": 57.0
+          }
+        ],
+        "trace_sha256": "259178b53ee0c64b30eb26cbd3f26400af5d3a6b1c23a27810dc7babb66a4e82"
+      },
+      "mixed-queued-r2": {
+        "version": 1,
+        "seed": 291,
+        "tasks": [
+          {
+            "task_id": "gsm8k-test-1280",
+            "task_type": "gsm8k",
+            "arrival_s": 0.0
+          },
+          {
+            "task_id": "hotpotqa-5a8b56d655429949d91db557",
+            "task_type": "hotpotqa",
+            "arrival_s": 3.0
+          },
+          {
+            "task_id": "longqa-77a3188a3b97619e1661cc289bb1a951308223219592696b",
+            "task_type": "longqa",
+            "arrival_s": 6.0
+          },
+          {
+            "task_id": "longqa-98bf7e9946e86278d6d2b938d751861981c5fe14c356ea68",
+            "task_type": "longqa",
+            "arrival_s": 9.0
+          },
+          {
+            "task_id": "gsm8k-test-1010",
+            "task_type": "gsm8k",
+            "arrival_s": 12.0
+          },
+          {
+            "task_id": "longqa-26a5366c80c3a569c474a3990f3383beb125d34149e8ed3e",
+            "task_type": "longqa",
+            "arrival_s": 15.0
+          },
+          {
+            "task_id": "longqa-666b2401378aceb59c9a4d6cc75b006f7c6af8a00c7d6f19",
+            "task_type": "longqa",
+            "arrival_s": 18.0
+          },
+          {
+            "task_id": "gsm8k-test-0285",
+            "task_type": "gsm8k",
+            "arrival_s": 21.0
+          },
+          {
+            "task_id": "hotpotqa-5ade99ad554299728e26c75d",
+            "task_type": "hotpotqa",
+            "arrival_s": 24.0
+          },
+          {
+            "task_id": "longqa-75f3798af3596cffefe8b932a00b1976f3f25fa0f42089fc",
+            "task_type": "longqa",
+            "arrival_s": 27.0
+          },
+          {
+            "task_id": "hotpotqa-5ab4da5b55429942dd415f96",
+            "task_type": "hotpotqa",
+            "arrival_s": 30.0
+          },
+          {
+            "task_id": "longqa-4b0f3138abafd9fe2f3a16c3b2ffd55199bc3771070b5cd9",
+            "task_type": "longqa",
+            "arrival_s": 33.0
+          },
+          {
+            "task_id": "longqa-d18fde9d0b8da2a2febb67a679847ee4ee3259e85a9565f4",
+            "task_type": "longqa",
+            "arrival_s": 36.0
+          },
+          {
+            "task_id": "gsm8k-test-0733",
+            "task_type": "gsm8k",
+            "arrival_s": 39.0
+          },
+          {
+            "task_id": "longqa-139d2fcf8763003414ebd0187eb30b94930de13c4ab754a0",
+            "task_type": "longqa",
+            "arrival_s": 42.0
+          },
+          {
+            "task_id": "longqa-220230ff5154e6f0ccad63965d06ce69a9226bd72cc32fa4",
+            "task_type": "longqa",
+            "arrival_s": 45.0
+          },
+          {
+            "task_id": "hotpotqa-5a8f0986554299458435d535",
+            "task_type": "hotpotqa",
+            "arrival_s": 48.0
+          },
+          {
+            "task_id": "hotpotqa-5a861c0d5542994775f606f7",
+            "task_type": "hotpotqa",
+            "arrival_s": 51.0
+          },
+          {
+            "task_id": "longqa-ed6c85899d2a29f6dc8e02ba62bc8f1b1043a8c135fdd132",
+            "task_type": "longqa",
+            "arrival_s": 54.0
+          },
+          {
+            "task_id": "gsm8k-test-1067",
+            "task_type": "gsm8k",
+            "arrival_s": 57.0
+          }
+        ],
+        "trace_sha256": "259178b53ee0c64b30eb26cbd3f26400af5d3a6b1c23a27810dc7babb66a4e82"
+      }
+    },
+    "jobs": [
+      {
+        "profile": "agentgate-b65536-r2-adaptive-backfill-elastic-tool",
+        "group": "agentgate",
+        "k": 2,
+        "parameters": {
+          "kv_budget": 65536,
+          "kv_margin_tokens": 256,
+          "kv_headroom": 0.9,
+          "working_set_budget": 65536,
+          "reuse_low": 0.6,
+          "reuse_high": 0.85,
+          "min_k": 1,
+          "max_k": 4,
+          "window_requests": 20,
+          "backfill_window": 2,
+          "backfill_max_skips": 2,
+          "elastic_tool_reservation": true
+        },
+        "scenario": "mixed-queued",
+        "mix": "mixed",
+        "arrival_rate": "queued",
+        "replicate": 1,
+        "trace": "mixed-queued-r1",
+        "job_id": "mixed-queued-r1--agentgate-b65536-r2-adaptive-backfill-elastic-tool"
+      },
+      {
+        "profile": "agentgate-b65536-r2-adaptive-backfill-elastic-tool",
+        "group": "agentgate",
+        "k": 2,
+        "parameters": {
+          "kv_budget": 65536,
+          "kv_margin_tokens": 256,
+          "kv_headroom": 0.9,
+          "working_set_budget": 65536,
+          "reuse_low": 0.6,
+          "reuse_high": 0.85,
+          "min_k": 1,
+          "max_k": 4,
+          "window_requests": 20,
+          "backfill_window": 2,
+          "backfill_max_skips": 2,
+          "elastic_tool_reservation": true
+        },
+        "scenario": "mixed-light",
+        "mix": "mixed",
+        "arrival_rate": "light",
+        "replicate": 1,
+        "trace": "mixed-light-r1",
+        "job_id": "mixed-light-r1--agentgate-b65536-r2-adaptive-backfill-elastic-tool"
+      },
+      {
+        "profile": "agentgate-b65536-r2-adaptive-backfill-elastic-tool",
+        "group": "agentgate",
+        "k": 2,
+        "parameters": {
+          "kv_budget": 65536,
+          "kv_margin_tokens": 256,
+          "kv_headroom": 0.9,
+          "working_set_budget": 65536,
+          "reuse_low": 0.6,
+          "reuse_high": 0.85,
+          "min_k": 1,
+          "max_k": 4,
+          "window_requests": 20,
+          "backfill_window": 2,
+          "backfill_max_skips": 2,
+          "elastic_tool_reservation": true
+        },
+        "scenario": "mixed-queued",
+        "mix": "mixed",
+        "arrival_rate": "queued",
+        "replicate": 0,
+        "trace": "mixed-queued-r0",
+        "job_id": "mixed-queued-r0--agentgate-b65536-r2-adaptive-backfill-elastic-tool"
+      },
+      {
+        "profile": "agentgate-b65536-r2-adaptive-backfill-elastic-tool",
+        "group": "agentgate",
+        "k": 2,
+        "parameters": {
+          "kv_budget": 65536,
+          "kv_margin_tokens": 256,
+          "kv_headroom": 0.9,
+          "working_set_budget": 65536,
+          "reuse_low": 0.6,
+          "reuse_high": 0.85,
+          "min_k": 1,
+          "max_k": 4,
+          "window_requests": 20,
+          "backfill_window": 2,
+          "backfill_max_skips": 2,
+          "elastic_tool_reservation": true
+        },
+        "scenario": "mixed-queued",
+        "mix": "mixed",
+        "arrival_rate": "queued",
+        "replicate": 2,
+        "trace": "mixed-queued-r2",
+        "job_id": "mixed-queued-r2--agentgate-b65536-r2-adaptive-backfill-elastic-tool"
+      },
+      {
+        "profile": "agentgate-b65536-r2-adaptive-backfill-elastic-tool",
+        "group": "agentgate",
+        "k": 2,
+        "parameters": {
+          "kv_budget": 65536,
+          "kv_margin_tokens": 256,
+          "kv_headroom": 0.9,
+          "working_set_budget": 65536,
+          "reuse_low": 0.6,
+          "reuse_high": 0.85,
+          "min_k": 1,
+          "max_k": 4,
+          "window_requests": 20,
+          "backfill_window": 2,
+          "backfill_max_skips": 2,
+          "elastic_tool_reservation": true
+        },
+        "scenario": "mixed-light",
+        "mix": "mixed",
+        "arrival_rate": "light",
+        "replicate": 2,
+        "trace": "mixed-light-r2",
+        "job_id": "mixed-light-r2--agentgate-b65536-r2-adaptive-backfill-elastic-tool"
+      },
+      {
+        "profile": "agentgate-b65536-r2-adaptive-backfill-elastic-tool",
+        "group": "agentgate",
+        "k": 2,
+        "parameters": {
+          "kv_budget": 65536,
+          "kv_margin_tokens": 256,
+          "kv_headroom": 0.9,
+          "working_set_budget": 65536,
+          "reuse_low": 0.6,
+          "reuse_high": 0.85,
+          "min_k": 1,
+          "max_k": 4,
+          "window_requests": 20,
+          "backfill_window": 2,
+          "backfill_max_skips": 2,
+          "elastic_tool_reservation": true
+        },
+        "scenario": "mixed-light",
+        "mix": "mixed",
+        "arrival_rate": "light",
+        "replicate": 0,
+        "trace": "mixed-light-r0",
+        "job_id": "mixed-light-r0--agentgate-b65536-r2-adaptive-backfill-elastic-tool"
+      }
+    ],
+    "k_diagnostic": {
+      "profile": "agentgate-b65536-r2",
+      "adaptive_backfill": "elastic-tool",
+      "original_plan": {
+        "path": "/home/ec2-user/phase2-development-6aa1230/tuning-delivery-0377dae/tuning-plan.json",
+        "sha256": "98097c55f038593af133f354247878072f2bbef2f162bc631b8c2d090b03b676"
+      },
+      "base_gate": {
+        "path": "/home/ec2-user/phase2-development-6aa1230/elastic-code-76e52d7/agent/working_set_gate.py",
+        "sha256": "a7ed2e651d523de8170108f3389b5c14541a9f79a11f5c4998eac50de52ce026"
+      },
+      "adaptive_control_design_sha256": "2203e3c0a04fa7e98dbe773b702aa36cf20e47a2dc05de4050f2e1cac3767749"
+    }
+  }
+}
