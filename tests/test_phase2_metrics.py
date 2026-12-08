@@ -3,7 +3,7 @@ import json
 import pytest
 
 from agent.open_loop import make_trace
-from scripts.phase2_metrics import analyze_run, compare_runs
+from scripts.phase2_metrics import analyze_run, audit_comparison, compare_runs
 from scripts.phase2_plot import plot_runs
 
 
@@ -79,6 +79,27 @@ def test_missing_terminal_never_produces_rate_or_valid_comparison(run_dir):
     assert summary["throughput"]["answered_per_s"] is None
     assert summary["throughput"]["correct_per_s"] is None
     assert not compare_runs([run_dir])["valid"]
+
+
+def test_backfill_comparison_allows_only_pinned_control_and_code_change(run_dir):
+    summary = analyze_run(run_dir)
+    run = summary["run"]
+    strict = run | {"stage": "k-diagnostic", "mode": "gpu", "k": 1, "matrix_sha256": "strict",
+                    "runtime": {"source_base_commit": "old", "gpu": "L4"},
+                    "parameters": {"max_k": 1, "working_set_budget": 65536},
+                    "comparison": run["comparison"] | {"pins": {"project_commit": "old", "gpu": "L4"}}}
+    optimized = strict | {
+        "matrix_sha256": "optimized", "strict_backfill_control_sha256": "strict",
+        "parameters": strict["parameters"] | {"backfill_window": 2, "backfill_max_skips": 2},
+        "comparison": strict["comparison"] | {"pins": {"project_commit": "new", "gpu": "L4"}},
+        "runtime": {"source_base_commit": "new", "gpu": "L4"},
+    }
+    def errors(other):
+        return audit_comparison([summary | {"run": strict}, summary | {"run": other}])[0]
+
+    assert errors(optimized) == []
+    assert any("pins" in e for e in errors(optimized | {"strict_backfill_control_sha256": "unmatched"}))
+    assert any("runtime" in e for e in errors(optimized | {"runtime": {"gpu": "different"}}))
 
 
 def test_fixture_plot_formats_and_separation(run_dir):

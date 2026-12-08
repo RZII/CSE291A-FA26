@@ -185,6 +185,15 @@ def profiles_for(stage: str, spec: dict, root: Path) -> list[dict]:
                 or any(type(cap) is not int or cap not in (1, 2, 4) for cap in caps)
                 or len(set(caps)) != len(caps)):
             raise Blocked("k_diagnostic.max_k must contain distinct values from 1, 2 and 4")
+        backfill = spec["k_diagnostic"].get("backfill")
+        if backfill is not None:
+            if (caps != [1] or not isinstance(backfill, dict)
+                    or any(type(backfill.get(name)) is not int or backfill[name] < 1
+                           for name in ("window", "max_skips"))):
+                raise Blocked("backfill diagnostic requires fixed K=1 and positive scan and skip bounds")
+            return [profile(f"{reference}-k1-max1-backfill", "agentgate", 1,
+                            **(chosen["parameters"] | {"max_k": 1}), backfill_window=backfill["window"],
+                            backfill_max_skips=backfill["max_skips"])]
         return [profile(f"{reference}-k1-max{cap}", "agentgate", 1,
                         **(chosen["parameters"] | {"max_k": cap})) for cap in caps]
     frozen = read_json(checked_file(root, selections.get("agentgate"), "C frozen AgentGate selection"))
@@ -352,8 +361,26 @@ def make_design(path: Path, stage: str) -> dict:
             raise Blocked("K diagnostic differs from original tuning controls or paired traces")
         reference_jobs = [job for job in prior["jobs"] if job["profile"] == diagnostic["profile"]]
         if (len(reference_jobs) != 6 or any(job["k"] != 2 or
-                job["parameters"] != (profiles[0]["parameters"] | {"max_k": 4}) for job in reference_jobs)):
+                job["parameters"] != ({k: v for k, v in profiles[0]["parameters"].items()
+                                       if k not in {"backfill_window", "backfill_max_skips"}} | {"max_k": 4})
+                for job in reference_jobs)):
             raise Blocked("K diagnostic original profile is not the matched initial-K=2, max-K=4 control")
+        if "backfill" in diagnostic:
+            fixed = read_json(checked_file(root, diagnostic["backfill"].get("strict_plan"),
+                                          "strict FIFO K=1 plan"))
+            strict = fixed["design"]
+            checked_plan(strict, fixed)
+            if (strict["stage"] != "k-diagnostic" or strict["mode"] != "gpu"
+                    or len(strict["jobs"]) != 6 or controls(design) != controls(strict)):
+                raise Blocked("backfill differs from strict K=1 controls or paired traces")
+            def paired(jobs):
+                return {job["trace"]: (job["group"], job["k"], job["arrival_rate"], job["replicate"],
+                                       {key: val for key, val in job["parameters"].items()
+                                        if key not in {"backfill_window", "backfill_max_skips"}}) for job in jobs}
+            if any("backfill_window" in job["parameters"] or "backfill_max_skips" in job["parameters"]
+                   for job in strict["jobs"]) or paired(jobs) != paired(strict["jobs"]):
+                raise Blocked("backfill requires six matched strict FIFO runs and changes only task admission order")
+            diagnostic = diagnostic | {"strict_design_sha256": fixed["design_sha256"]}
         design["k_diagnostic"] = diagnostic
     return design
 

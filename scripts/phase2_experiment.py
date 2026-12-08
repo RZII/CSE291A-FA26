@@ -86,6 +86,9 @@ def policy_args(job: dict, components: dict) -> tuple[list[str], list[str]]:
         component = components["task_gate"]
         options = component.get("config", {}) | {"working_set_budget": params["working_set_budget"]}
         runner += ["--task-gate", component["factory"], "--task-gate-config", json.dumps(options)]
+        if "backfill_window" in params:
+            runner += ["--backfill-window", str(params["backfill_window"]),
+                       "--backfill-max-skips", str(params["backfill_max_skips"])]
     if adaptive:
         component = components["adaptive_k"]
         options = component.get("config", {}) | {
@@ -119,6 +122,8 @@ def run_attempt(attempt: Path, design: dict, job: dict, sha: str, environment: d
                            "policy": policy, "comparison": common, "freeze_sha256": freeze_sha,
                            "components": components, "approval_sha256": digest(approval) if approval else None,
                            "cost_estimate_usd": None}
+        if "backfill_window" in job["parameters"]:
+            effective["strict_backfill_control_sha256"] = design["k_diagnostic"]["strict_design_sha256"]
         write_json(attempt / "effective.json", effective)
         runner, scheduler = policy_args(job, components)
         runner += ["--trace", str(trace_path), "--out-dir", str(attempt),

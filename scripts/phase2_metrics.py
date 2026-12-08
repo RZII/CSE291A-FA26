@@ -255,6 +255,9 @@ def verify_runtime_and_scoring(run_dir, effective, trace, tasks, errors):
         if gate_factory and mapping(recorded.get("task_gate_config")).get("working_set_budget") != (
                 mapping(effective.get("parameters")).get("working_set_budget")):
             errors.append("config.json: task working-set budget differs")
+        for key in ("backfill_window", "backfill_max_skips"):
+            if recorded.get(key, 0) != mapping(effective.get("parameters")).get(key, 0):
+                errors.append(f"config.json: task admission {key} differs")
     if experiment:
         if experiment.get("runner_exit_code") != 0 or not number(experiment.get("finished")):
             errors.append("experiment.json: finished, successful runner required")
@@ -716,6 +719,59 @@ def audit_effective_config(effective, tasks, events, errors):
                 errors.append(f"{task['task_id']}: task completed after scheduled deadline")
 
 
+def audit_backfill(effective, lifecycle, errors):
+    params = mapping(effective.get("parameters"))
+    window, cap = params.get("backfill_window", 0), params.get("backfill_max_skips", 0)
+    if not (window or cap):
+        if any(e.get("event") in {"task_backfill", "task_backfill_limit"} for e in lifecycle):
+            errors.append("task_events.jsonl: unconfigured task backfill")
+        return {}
+    if type(window) is not int or window < 1 or type(cap) is not int or cap < 1:
+        errors.append("effective.json: invalid backfill bounds")
+        return {}
+    queued, grants, marks, denied = {}, set(), set(), set()
+    skipped = defaultdict(int)
+    limit_hits = set()
+    for e in lifecycle:
+        kind, task_id = e.get("event"), e.get("task_id")
+        head = next(iter(queued), None)
+        if kind == "run_start" and (e.get("backfill_window"), e.get("backfill_max_skips")) != (window, cap):
+            errors.append("task_events.jsonl: backfill bounds differ from effective policy")
+        elif kind == "task_arrival":
+            queued[task_id] = None
+        elif kind == "task_admission_decision":
+            if e.get("allowed") is True:
+                grants.add(task_id)
+            if task_id == head:
+                denied.discard(task_id)
+                if e.get("allowed") is False and e.get("reason") == "budget":
+                    denied.add(task_id)
+        elif kind == "task_backfill":
+            offset = e.get("queue_offset")
+            if (head is None or e.get("blocked_head_task_id") != head or head not in denied
+                    or task_id not in queued or task_id not in grants or task_id in marks
+                    or type(offset) is not int or not 1 <= offset <= window
+                    or list(queued).index(task_id) != offset or skipped[head] >= cap
+                    or e.get("head_skips") != skipped[head] + 1):
+                errors.append(f"{task_id}: invalid backfill admission")
+                continue
+            skipped[head] += 1
+            marks.add(task_id)
+        elif kind == "task_backfill_limit":
+            if task_id != head or skipped[task_id] != cap or e.get("head_skips") != cap or task_id in limit_hits:
+                errors.append(f"{task_id}: invalid backfill limit event")
+            limit_hits.add(task_id)
+        elif kind in {"task_start", "task_terminal"}:
+            if kind == "task_start" and task_id != head and task_id not in marks:
+                errors.append(f"{task_id}: out-of-order task start without backfill evidence")
+            queued.pop(task_id, None)
+            grants.discard(task_id)
+            denied.discard(task_id)
+    if limit_hits != {head for head, n in skipped.items() if n == cap}:
+        errors.append("task_events.jsonl: missing or extra backfill limit events")
+    return {"task_backfills": len(marks), "task_backfill_limit_hits": len(limit_hits)}
+
+
 def analyze_run(run_dir):
     """Read immutable run inputs; preserve invalid evidence and return audit diagnostics."""
     run_dir = Path(run_dir)
@@ -730,6 +786,7 @@ def analyze_run(run_dir):
     drain = read_object(run_dir / "drain.json", errors, required=effective.get("mode") == "gpu")
     planned = validate_trace(trace, effective, errors)
     tasks, start_event, end_event = task_lifecycle(lifecycle, planned, errors)
+    backfill = audit_backfill(effective, lifecycle, errors)
     audit_effective_config(effective, tasks, events, errors)
     verify_grades(events, tasks, errors)
     verify_runtime_and_scoring(run_dir, effective, trace, tasks, errors)
@@ -798,7 +855,7 @@ def analyze_run(run_dir):
         "drain": {**drain, "runner_cancellation_cleanup_s": end_event.get("cancellation_cleanup_s")},
         "resources": resources,
         "cache": cache_metrics(run_dir, requests),
-        "policy": policy_metrics(scheduler, requests, timeline, effective, all_events),
+        "policy": policy_metrics(scheduler, requests, timeline, effective, all_events) | backfill,
         "task_rows": tasks,
         "request_rows": requests,
         "timeline": timeline,
@@ -830,6 +887,8 @@ def flatten(summary):
                 "context_overflow_requests", "unfinished_agents_peak", "working_set_peak_tokens",
                 "request_reservation_peak_tokens"):
         row[key] = summary["policy"][key]
+    for key in ("task_backfills", "task_backfill_limit_hits"):
+        row[key] = summary["policy"].get(key, 0)
     for key in ("queue_s", "model_service_s", "first_token_s"):
         clean = key.removesuffix("_s")
         row["per_request_" + clean + "_p95_s"] = summary["latency_request"][key]["p95"]
@@ -840,6 +899,21 @@ def flatten(summary):
     row["drain_s"] = summary["drain"].get("elapsed_s")
     row["verified_idle"] = summary["drain"].get("verified_idle")
     return row
+
+
+def is_pinned_backfill_pair(a, b):
+    for optimized, strict in ((a, b), (b, a)):
+        params = mapping(optimized.get("parameters"))
+        strict_params = mapping(strict.get("parameters"))
+        control = optimized.get("strict_backfill_control_sha256")
+        if (control and control == strict.get("matrix_sha256")
+                and params.get("backfill_window") and "backfill_window" not in strict_params
+                and optimized.get("group") == strict.get("group") == "agentgate"
+                and optimized.get("k") == strict.get("k") == 1
+                and {k: v for k, v in params.items() if k not in {"backfill_window", "backfill_max_skips"}}
+                == strict_params):
+            return True
+    return False
 
 
 def audit_comparison(summaries):
@@ -886,6 +960,16 @@ def audit_comparison(summaries):
                 errors.append(f"{label}: missing comparison configuration")
                 continue
             mismatches = sorted(key for key in expected.keys() | actual.keys() if expected.get(key) != actual.get(key))
+            if stage == "k-diagnostic" and is_pinned_backfill_pair(ref, run):
+                def without_code(values, field):
+                    return {key: value for key, value in mapping(values).items() if key != field}
+
+                if ("pins" in mismatches and without_code(expected.get("pins"), "project_commit")
+                        == without_code(actual.get("pins"), "project_commit")):
+                    mismatches.remove("pins")
+                if (without_code(ref.get("runtime"), "source_base_commit")
+                        != without_code(run.get("runtime"), "source_base_commit")):
+                    mismatches.append("runtime")
             if mismatches:
                 errors.append(f"{ref_label} vs {label}: paired settings differ in {', '.join(mismatches)}")
         if stage != "final":

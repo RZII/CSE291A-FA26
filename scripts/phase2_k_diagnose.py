@@ -75,19 +75,27 @@ def summarize(runs, growth_fallback):
         })
         if s["policy"]["working_set_peak_tokens"] is not None:
             gate_peaks.append(s["policy"]["working_set_peak_tokens"])
-        active, fallback = {}, set()
+        active, fallback, queued = {}, set(), {}
         long_head_block, fallback_block = {}, {}
         denied_tasks, denied_short, with_long, removable_short = set(), set(), set(), set()
         budget = s["run"]["parameters"].get("working_set_budget")
         for e in task_events:
             event, task = e["event"], e.get("task_id")
-            if event == "task_admission_decision":
+            if event == "task_arrival":
+                queued[task] = None
+            elif event in {"task_start", "task_terminal"}:
+                queued.pop(task, None)
+            elif event == "task_backfill":
+                gate["backfills"] += 1
+            elif event == "task_backfill_limit":
+                gate["backfill_limit_hits"] += 1
+            elif event == "task_admission_decision":
                 if e["allowed"]:
                     active[task] = e["task_type"]
                 else:
                     denied_tasks.add(task)
                     gate["denied_decisions"] += 1
-                    if e["task_type"] == "longqa":
+                    if e["task_type"] == "longqa" and task == next(iter(queued), None):
                         long_head_block.setdefault(task, e["elapsed_s"])
                         if fallback and (e["total_working_set_tokens"] + e["working_set_tokens"]
                                          - len(fallback) * growth_fallback <= budget):
@@ -145,8 +153,11 @@ def main():
     cli.add_argument("--evidence", type=Path, required=True)
     cli.add_argument("--growth", type=Path, required=True)
     cli.add_argument("--fixed-k1", type=Path, help="completed first-phase six-run diagnostic")
+    cli.add_argument("--backfill", type=Path, help="completed six-run experiment matched to --fixed-k1")
     cli.add_argument("--output", type=Path, required=True)
     args = cli.parse_args()
+    if args.backfill and not args.fixed_k1:
+        cli.error("--backfill requires the strict --fixed-k1 results")
     evidence = read(args.evidence)
     if evidence["status"] != "no-eligible-candidate":
         raise ValueError("diagnosis expects the original no-selection evidence")
@@ -176,6 +187,21 @@ def main():
                     for _, s in supplement)):
             raise ValueError("first phase must contain the exact matched fixed-K=1 cohort")
         selected["fixed_k1"] = supplement
+        if args.backfill:
+            optimized = list(collect(args.backfill))
+            actual = {(s["run"]["arrival_rate"], s["run"]["replicate"], s["run"]["trace_sha256"])
+                      for _, s in optimized}
+            strict_sha = supplement[0][1]["run"]["matrix_sha256"]
+            expected_params = supplement[0][1]["run"]["parameters"]
+            if (len(optimized) != 6 or actual != expected
+                    or any(s["run"]["stage"] != "k-diagnostic" or s["run"]["k"] != 1
+                           or s["run"].get("strict_backfill_control_sha256") != strict_sha
+                           or not s["run"]["parameters"].get("backfill_window")
+                           or {k: v for k, v in s["run"]["parameters"].items()
+                               if k not in {"backfill_window", "backfill_max_skips"}} != expected_params
+                           for _, s in optimized)):
+                raise ValueError("backfill results do not match the six strict K=1 controls")
+            selected["backfill"] = optimized
     fixed = {s["run"]["replicate"]: (path, s) for path, s in selected["fifo"]
              if s["run"]["arrival_rate"] == "queued"}
     flips = defaultdict(Counter)

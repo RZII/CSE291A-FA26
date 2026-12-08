@@ -16,6 +16,9 @@ def main():
     cli.add_argument("--reference-profile", required=True)
     cli.add_argument("--max-k", type=int, choices=(1, 2, 4), action="append",
                      help="include only this cap; repeat to include several")
+    cli.add_argument("--strict-k1-plan", type=Path, help="compare a backfill run to the existing strict K=1 plan")
+    cli.add_argument("--backfill-window", type=int, default=2)
+    cli.add_argument("--backfill-max-skips", type=int, default=2)
     cli.add_argument("--out", type=Path, required=True)
     args = cli.parse_args()
     try:
@@ -35,6 +38,10 @@ def main():
         }
         if args.max_k:
             spec["k_diagnostic"]["max_k"] = args.max_k
+        if args.strict_k1_plan:
+            spec["k_diagnostic"] |= {"max_k": [1], "backfill": {
+                "window": args.backfill_window, "max_skips": args.backfill_max_skips,
+                "strict_plan": reference(args.strict_k1_plan)}}
         component_refs(spec, args.out.resolve().parent, {"agentgate"})
         with args.out.open("x") as stream:
             stream.write(checked_toml(spec))

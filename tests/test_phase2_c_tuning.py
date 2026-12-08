@@ -236,6 +236,24 @@ def test_k_diagnostic_preserves_original_controls(tmp_path, monkeypatch):
     assert all(job["k"] == job["parameters"]["min_k"] == job["parameters"]["max_k"] == 1
                for job in first_phase["jobs"])
     assert digest(first_phase) != digest(design)
+    strict_plan = tmp_path / "strict-k1.json"
+    write_json(strict_plan, {"design": first_phase, "design_sha256": digest(first_phase)})
+    spec["k_diagnostic"]["backfill"] = {"window": 2, "max_skips": 2,
+                                     "strict_plan": {"path": str(strict_plan), "sha256": file_hash(strict_plan)}}
+    diagnostic.write_text(checked_toml(spec))
+    backfill = make_design(diagnostic, "k-diagnostic")
+    assert backfill["traces"] == first_phase["traces"]
+    assert len(backfill["jobs"]) == 6
+    assert backfill["k_diagnostic"]["strict_design_sha256"] == digest(first_phase)
+    strict_by_trace = {job["trace"]: job for job in first_phase["jobs"]}
+    for job in backfill["jobs"]:
+        prior = strict_by_trace[job["trace"]]
+        assert job["k"] == prior["k"] == 1
+        assert job["parameters"] == prior["parameters"] | {"backfill_window": 2, "backfill_max_skips": 2}
+        runner, scheduler = policy_args(job, components)
+        assert runner[-4:] == ["--backfill-window", "2", "--backfill-max-skips", "2"]
+        assert scheduler == policy_args(prior, components)[1]
+    spec["k_diagnostic"].pop("backfill")
     comparison = {key: {} for key in ("resource", "agent_config", "pins", "data_sha256", "environment")}
     comparison["partition"] = first_phase["partition"]
     effective = {"mode": first_phase["mode"], "stage": first_phase["stage"], "comparison": comparison}

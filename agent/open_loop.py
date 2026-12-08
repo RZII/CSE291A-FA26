@@ -13,6 +13,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Iterable
 from copy import deepcopy
 from dataclasses import asdict, dataclass
+from itertools import islice
 from pathlib import Path
 
 from agent.phase2_clock import timestamp
@@ -79,11 +80,13 @@ async def run_open_loop(
     queue_capacity: int,
     task_timeout_s: float,
     gate: TaskGate | None = None,
+    backfill_window: int = 0,
+    backfill_max_skips: int = 0,
     agent_log: EventLog | None = None,
     on_result: Callable[[dict], None] | None = None,
     setup_s: float | None = None,
 ) -> list[dict]:
-    """Replay offsets with a FIFO task gate and a distinct cap on unfinished agents.
+    """Replay offsets with optional bounded backfill and a cap on unfinished agents.
 
     `run_fn` is cancelled at the absolute arrival-based deadline. The caller
     may observe backend work beyond this coroutine's return via the scheduler
@@ -94,6 +97,10 @@ async def run_open_loop(
         raise ValueError("max_active_tasks must be positive and queue_capacity must be nonnegative")
     if not math.isfinite(task_timeout_s) or task_timeout_s < 0:
         raise ValueError("task timeout must be finite and nonnegative")
+    if (type(backfill_window) is not int or backfill_window < 0
+            or type(backfill_max_skips) is not int or backfill_max_skips < 0
+            or bool(backfill_window) != bool(backfill_max_skips) or (backfill_window and gate is None)):
+        raise ValueError("backfill needs a task gate and positive window and skip limit together")
     if any(tasks.get(offer.task_id, {}).get("type") != offer.task_type for offer in trace.tasks):
         raise ValueError("task inputs do not match the trace")
 
@@ -111,6 +118,10 @@ async def run_open_loop(
     gate_failure: Exception | None = None
     offers_by_id = {offer.task_id: offer for offer in trace.tasks}
     last_terminal = epoch
+    protected_head = None
+    head_skips = 0
+    backfill_config = ({"backfill_window": backfill_window, "backfill_max_skips": backfill_max_skips}
+                       if backfill_window else {})
 
     def write(event: str, offer: TaskOffer | None = None, *, elapsed_s=None, **fields):
         elapsed = loop.time() - epoch if elapsed_s is None else elapsed_s
@@ -201,38 +212,64 @@ async def run_open_loop(
         while queued and (due := deadline(queued[0])) is not None and now >= due:
             finish(queued.popleft(), Outcome("timeout", reason="admission_deadline"))
 
+    def attempt_admission(offer: TaskOffer, now: float) -> AdmissionDecision:
+        # A granted attempt owns the reservation. A refusal has not reserved anything.
+        decision = gate.try_admit(offer, now - epoch)
+        if not isinstance(decision, AdmissionDecision):
+            raise ValueError("task gate must return AdmissionDecision")
+        try:
+            write("task_admission_decision", offer, active_tasks=len(active),
+                  decision_ms=(loop.time() - now) * 1000, **asdict(decision))
+        except Exception:
+            if decision.allowed:
+                gate.release(offer, loop.time() - epoch)
+            raise
+        return decision
+
     def dispatch():
+        nonlocal protected_head, head_skips
         while queued and len(active) < max_active_tasks:
             now = loop.time()
             expire_queued(now)
             if not queued:
                 break
-            offer = queued[0]
+            head = offer = queued[0]
+            if protected_head != head:
+                protected_head, head_skips = head, 0
+            offset = 0
             if gate is not None:
-                decision = gate.try_admit(offer, now - epoch)
-                if not isinstance(decision, AdmissionDecision):
-                    raise ValueError("task gate must return AdmissionDecision")
-                try:
-                    write("task_admission_decision", offer, active_tasks=len(active),
-                          decision_ms=(loop.time() - now) * 1000, **asdict(decision))
-                except Exception:
-                    if decision.allowed:
-                        gate.release(offer, loop.time() - epoch)
-                    raise
+                decision = attempt_admission(head, now)
                 if not decision.allowed:
-                    break
+                    if decision.reason != "budget" or head_skips >= backfill_max_skips:
+                        break
+                    for position, candidate in enumerate(islice(queued, 1, backfill_window + 1), 1):
+                        scan_now = loop.time()
+                        if (due := deadline(head)) is not None and scan_now >= due:
+                            break
+                        # This is a real attempt, never a probe. Commit the first grant.
+                        if attempt_admission(candidate, scan_now).allowed:
+                            offer, offset = candidate, position
+                            break
+                    if not offset:
+                        break
                 if (due := deadline(offer)) is not None and loop.time() >= due:
-                    queued.popleft()
+                    queued.remove(offer)
                     try:
                         finish(offer, Outcome("timeout", reason="admission_deadline"))
                     finally:
                         release(offer)
                     continue
-            queued.popleft()
+            queued.remove(offer)
             slots[offer] = f"agent-{len(slots)}"
             task = asyncio.create_task(execute(offer), name=offer.task_id)
             active[offer] = task
             task.add_done_callback(lambda _: wake.set())
+            if offset:
+                head_skips += 1
+                write("task_backfill", offer, blocked_head_task_id=head.task_id,
+                      queue_offset=offset, head_skips=head_skips)
+                if head_skips == backfill_max_skips:
+                    write("task_backfill_limit", head, head_skips=head_skips)
             write("task_start", offer, active_tasks=len(active))
 
     interrupted = True
@@ -243,7 +280,7 @@ async def run_open_loop(
         agent_log.observer = observe
     write("run_start", elapsed_s=0.0, trace_sha256=trace.trace_sha256, seed=trace.seed, offered_count=len(trace.tasks),
           max_active_tasks=max_active_tasks, task_queue_capacity=queue_capacity, task_timeout_s=task_timeout_s,
-          runner_setup_s=setup_s, task_gate_enabled=gate is not None)
+          runner_setup_s=setup_s, task_gate_enabled=gate is not None, **backfill_config)
     try:
         while arrivals or queued or active:
             wake.clear()
@@ -312,6 +349,8 @@ def main():
     parser.add_argument("--task-queue-capacity", type=int, required=True)
     parser.add_argument("--task-gate", metavar="MODULE:FACTORY")
     parser.add_argument("--task-gate-config", default="{}", metavar="JSON")
+    parser.add_argument("--backfill-window", type=int, default=0)
+    parser.add_argument("--backfill-max-skips", type=int, default=0)
     parser.add_argument("--tokenizer-url", help="llama.cpp origin for runtime prompt token counts")
     args = parser.parse_args()
     started = time.monotonic()
@@ -340,6 +379,8 @@ def main():
               "max_active_tasks": args.max_active_tasks, "task_queue_capacity": args.task_queue_capacity,
               "task_gate": args.task_gate, "task_gate_config": options, "tokenizer_url": args.tokenizer_url,
               **asdict(cfg)}
+    if args.backfill_window or args.backfill_max_skips:
+        config.update(backfill_window=args.backfill_window, backfill_max_skips=args.backfill_max_skips)
     with (out / "config.json").open("x", encoding="utf-8") as config_file:
         json.dump(config, config_file, indent=2)
         config_file.write("\n")
@@ -360,6 +401,7 @@ def main():
                 trace, tasks, functools.partial(run_task, cfg=cfg, log=event_log, tokenizer_url=args.tokenizer_url),
                 task_log.write, max_active_tasks=args.max_active_tasks, queue_capacity=args.task_queue_capacity,
                 task_timeout_s=cfg.agent.task_timeout_s, gate=gate, agent_log=event_log,
+                backfill_window=args.backfill_window, backfill_max_skips=args.backfill_max_skips,
                 on_result=save_result, setup_s=time.monotonic() - started,
             )
         finally:
