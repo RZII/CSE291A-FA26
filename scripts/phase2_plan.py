@@ -33,6 +33,7 @@ AGENT = {
 }
 DIGEST = re.compile(r"[0-9a-f]{64}")
 LABEL = re.compile(r"[a-z0-9][a-z0-9-]*")
+ELASTIC_GATE = "agent.elastic_working_set_gate:ElasticWorkingSetGate"
 
 
 class Blocked(ValueError):
@@ -180,6 +181,15 @@ def profiles_for(stage: str, spec: dict, root: Path) -> list[dict]:
         chosen = next((candidate for candidate in grid if candidate["profile"] == reference), None)
         if chosen is None:
             raise Blocked("k_diagnostic.profile must name a profile from the formal tuning grid")
+        diagnostic = spec["k_diagnostic"]
+        if "adaptive_backfill" in diagnostic:
+            mode = diagnostic["adaptive_backfill"]
+            if (mode not in ("standard", "elastic-tool") or reference != "agentgate-b65536-r2"
+                    or "backfill" in diagnostic or "max_k" in diagnostic):
+                raise Blocked("adaptive backfill requires the matched b65536-r2 profile and the original K limits")
+            elastic = {"elastic_tool_reservation": True} if mode == "elastic-tool" else {}
+            return [profile(f"{reference}-adaptive-backfill-{mode}", "agentgate", chosen["k"],
+                            **chosen["parameters"], backfill_window=2, backfill_max_skips=2, **elastic)]
         caps = spec["k_diagnostic"].get("max_k", [4, 2, 1])
         if (not isinstance(caps, list) or not caps
                 or any(type(cap) is not int or cap not in (1, 2, 4) for cap in caps)
@@ -357,14 +367,28 @@ def make_design(path: Path, stage: str) -> dict:
                                        "inputs": {k: v["sha256"] for k, v in component.get("inputs", {}).items()}}
                                for name, component in value["components"].items()},
             }
-        if controls(design) != controls(prior):
+        actual_controls, original_controls = controls(design), controls(prior)
+        if diagnostic.get("adaptive_backfill") == "elastic-tool":
+            actual_gate = actual_controls["components"]["task_gate"]
+            prior_gate = original_controls["components"]["task_gate"]
+            base = checked_file(root, diagnostic.get("base_gate"), "original working-set gate")
+            source = Path(__file__).resolve().parents[1] / "agent/working_set_gate.py"
+            if (actual_gate["factory"] != ELASTIC_GATE or base.resolve() != source
+                    or file_hash(base) != prior_gate["sha256"]):
+                raise Blocked("elastic tool reservation requires the pinned original gate and elastic factory")
+            # The adapter identity is the only component change. Compare its config and inputs below.
+            actual_gate.update(factory=prior_gate["factory"], sha256=prior_gate["sha256"])
+        if actual_controls != original_controls:
             raise Blocked("K diagnostic differs from original tuning controls or paired traces")
         reference_jobs = [job for job in prior["jobs"] if job["profile"] == diagnostic["profile"]]
         if (len(reference_jobs) != 6 or any(job["k"] != 2 or
                 job["parameters"] != ({k: v for k, v in profiles[0]["parameters"].items()
-                                       if k not in {"backfill_window", "backfill_max_skips"}} | {"max_k": 4})
+                                       if k not in {"backfill_window", "backfill_max_skips",
+                                                    "elastic_tool_reservation"}} | {"max_k": 4})
                 for job in reference_jobs)):
             raise Blocked("K diagnostic original profile is not the matched initial-K=2, max-K=4 control")
+        if "adaptive_backfill" in diagnostic:
+            diagnostic = diagnostic | {"adaptive_control_design_sha256": original["design_sha256"]}
         if "backfill" in diagnostic:
             fixed = read_json(checked_file(root, diagnostic["backfill"].get("strict_plan"),
                                           "strict FIFO K=1 plan"))

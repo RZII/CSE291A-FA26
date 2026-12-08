@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from scripts import cache_transfers
+from scripts.phase2_plan import ELASTIC_GATE
 
 STATUSES = {"completed", "failed", "timeout", "rejected", "cancelled"}
 REQUEST_TERMINALS = {"request_end", "request_error", "request_cancel", "request_cancelled"}
@@ -772,6 +773,34 @@ def audit_backfill(effective, lifecycle, errors):
     return {"task_backfills": len(marks), "task_backfill_limit_hits": len(limit_hits)}
 
 
+def audit_elastic_reservation(effective, lifecycle, errors):
+    params = mapping(effective.get("parameters"))
+    gate = mapping(mapping(effective.get("components")).get("task_gate"))
+    enabled = params.get("elastic_tool_reservation") is True
+    if enabled != (gate.get("factory") == ELASTIC_GATE):
+        errors.append("elastic tool reservation flag does not match the effective task gate")
+    parked = set()
+    count = 0
+    for event in lifecycle:
+        if event.get("event") != "working_set_update":
+            continue
+        task, reason, source = event.get("task_id"), event.get("reason"), event.get("source")
+        if reason == "tool_wait:retained_context":
+            if not enabled or source != "tool_start" or task in parked:
+                errors.append("unexpected elastic tool reservation reduction")
+            parked.add(task)
+            count += 1
+        elif reason == "tool_wait:restore_estimate":
+            if source not in {"tool_end", "tool_cancelled"} or task not in parked:
+                errors.append("elastic tool reservation restore lacks a matching reduction")
+            parked.discard(task)
+        elif source in {"request_prepared", "task_terminal"}:
+            parked.discard(task)
+    if parked:
+        errors.append("elastic tool reservations were not restored or released")
+    return {"elastic_tool_reductions": count} if enabled else {}
+
+
 def analyze_run(run_dir):
     """Read immutable run inputs; preserve invalid evidence and return audit diagnostics."""
     run_dir = Path(run_dir)
@@ -787,6 +816,7 @@ def analyze_run(run_dir):
     planned = validate_trace(trace, effective, errors)
     tasks, start_event, end_event = task_lifecycle(lifecycle, planned, errors)
     backfill = audit_backfill(effective, lifecycle, errors)
+    elastic = audit_elastic_reservation(effective, lifecycle, errors)
     audit_effective_config(effective, tasks, events, errors)
     verify_grades(events, tasks, errors)
     verify_runtime_and_scoring(run_dir, effective, trace, tasks, errors)
@@ -855,7 +885,7 @@ def analyze_run(run_dir):
         "drain": {**drain, "runner_cancellation_cleanup_s": end_event.get("cancellation_cleanup_s")},
         "resources": resources,
         "cache": cache_metrics(run_dir, requests),
-        "policy": policy_metrics(scheduler, requests, timeline, effective, all_events) | backfill,
+        "policy": policy_metrics(scheduler, requests, timeline, effective, all_events) | backfill | elastic,
         "task_rows": tasks,
         "request_rows": requests,
         "timeline": timeline,
@@ -887,7 +917,7 @@ def flatten(summary):
                 "context_overflow_requests", "unfinished_agents_peak", "working_set_peak_tokens",
                 "request_reservation_peak_tokens"):
         row[key] = summary["policy"][key]
-    for key in ("task_backfills", "task_backfill_limit_hits"):
+    for key in ("task_backfills", "task_backfill_limit_hits", "elastic_tool_reductions"):
         row[key] = summary["policy"].get(key, 0)
     for key in ("queue_s", "model_service_s", "first_token_s"):
         clean = key.removesuffix("_s")

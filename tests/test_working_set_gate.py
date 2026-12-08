@@ -296,3 +296,100 @@ def test_backfill_logging_failure_releases_committed_reservations(growth_path):
         assert {e["task_id"] for e in events if e["event"] == "task_terminal"} == {o.task_id for o in offers}
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("decoded, request_id, discounted", [(1, "r", True), (None, "r", False),
+                                                            (1, "wrong", False), (9, "r", False)])
+def test_elastic_tool_reservation_restores_estimate_and_keeps_request_budget(growth_path, decoded, request_id, discounted):
+    from agent.elastic_working_set_gate import ElasticWorkingSetGate
+
+    gate = ElasticWorkingSetGate(50, str(growth_path))
+    a, b, c = map(offer, ("a", "b", "c"))
+    assert gate.try_admit(a, 0).allowed
+    fields = {"task_id": "a", "task_type": "gsm8k", "step": 1}
+    gate.observe(fields | {"event": "request_prepared", "request_id": "r", "input_tokens": 24})
+    gate.observe(fields | {"event": "request_end", "request_id": request_id, "predicted_n": decoded})
+    parked = gate.observe(fields | {"event": "tool_start"})
+    assert parked["working_set_tokens"] == (25 if discounted else 29)
+    assert gate.try_admit(b, 0).allowed == discounted
+    gate.observe(fields | {"event": "tool_cancelled"})
+    assert gate.total == (54 if discounted else 29)
+    assert not gate.try_admit(c, 0).allowed
+    gate.observe(fields | {"event": "request_prepared", "request_id": "next", "step": 2, "input_tokens": 22})
+    assert gate.total == (57 if discounted else 32)
+    gate.release(a, 1)
+    if discounted:
+        gate.release(b, 1)
+    assert gate.total == 0
+
+
+@pytest.mark.parametrize("elastic", [False, True])
+def test_adaptive_backfill_with_loopback_runtime(tmp_path, growth_path, elastic):
+    from scripts.phase2_plan import ELASTIC_GATE
+
+    spec = Path(__file__).resolve().parents[1] / "experiments/phase2_role_d_smoke.toml"
+    design = make_design(spec, "smoke")
+    short = load_tasks("gsm8k")[:2]
+    trace = make_trace([(short[0]["id"], "gsm8k", 0), (load_tasks("longqa")[0]["id"], "longqa", 0),
+                        (short[1]["id"], "gsm8k", 0)], seed=291)
+    design["traces"] = {"matched": trace}
+    design["k_diagnostic"] = {"adaptive_control_design_sha256": "fixture-control"}
+    job = next(j for j in design["jobs"] if j["group"] == "agentgate") | {"trace": "matched", "k": 2}
+    job["parameters"] |= {"working_set_budget": 50, "min_k": 1, "max_k": 4,
+                          "backfill_window": 2, "backfill_max_skips": 2}
+    if elastic:
+        job["parameters"]["elastic_tool_reservation"] = True
+    components = {
+        "task_gate": {"factory": ELASTIC_GATE if elastic else "agent.working_set_gate:WorkingSetGate",
+                      "config": {"growth_table_path": str(growth_path)}},
+        "adaptive_k": {"factory": "agent.adaptive_k:AdaptiveKController"},
+    }
+    attempt = tmp_path / "attempt"
+    attempt.mkdir()
+    status = run_attempt(attempt, design, job, digest(design), {}, components, None, None, None, None)
+    assert status["state"] == "completed", status
+    summary = analyze_run(attempt)
+    assert summary["audit"]["valid"] and summary["drain"]["verified_idle"]
+    assert summary["tasks"]["all"]["counts"]["completed"] == 3
+    assert summary["policy"]["task_backfills"] == 1
+    assert ("elastic_tool_reductions" in summary["policy"]) == elastic
+    assert all(r["k_current"] == 2 for r in summary["request_rows"])
+
+
+def test_elastic_tool_observation_wakes_waiting_admission(growth_path, tmp_path):
+    from agent.elastic_working_set_gate import ElasticWorkingSetGate
+
+    async def scenario():
+        gate = ElasticWorkingSetGate(49, str(growth_path))
+        a, b = map(offer, ("a", "b"))
+        tasks = {item.task_id: {"id": item.task_id, "type": item.task_type} for item in (a, b)}
+        log = EventLog(tmp_path / "events.jsonl", "test", phase2=True)
+        admitted = asyncio.Event()
+        events = []
+
+        async def run(task, agent_id):
+            if task["id"] == "a":
+                fields = {"task_id": "a", "agent_id": agent_id, "step": 1}
+                log.write("request_prepared", **fields, request_id="r", input_tokens=23)
+                log.write("request_end", **fields, request_id="r", predicted_n=1)
+                log.write("tool_start", **fields)
+                await admitted.wait()
+                log.write("tool_end", **fields)
+            else:
+                admitted.set()
+            return {"status": "answered", "final_answer": "ok", "grade": {"correct": True}}
+
+        out = await run_open_loop(
+            ArrivalTrace(0, (a, b)), tasks, run,
+            lambda event, **fields: events.append({"event": event, **fields}),
+            max_active_tasks=2, queue_capacity=2, task_timeout_s=1, gate=gate, agent_log=log,
+        )
+        log.close()
+        assert [task["status"] for task in out] == ["completed", "completed"]
+        reduction = next(i for i, e in enumerate(events) if e.get("reason") == "tool_wait:retained_context")
+        started_b = next(i for i, e in enumerate(events) if e["event"] == "task_start" and e["task_id"] == "b")
+        restore = next(i for i, e in enumerate(events) if e.get("reason") == "tool_wait:restore_estimate")
+        assert reduction < started_b < restore
+        assert gate.total == 0
+
+    asyncio.run(scenario())

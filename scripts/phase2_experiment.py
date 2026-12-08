@@ -123,7 +123,11 @@ def run_attempt(attempt: Path, design: dict, job: dict, sha: str, environment: d
                            "components": components, "approval_sha256": digest(approval) if approval else None,
                            "cost_estimate_usd": None}
         if "backfill_window" in job["parameters"]:
-            effective["strict_backfill_control_sha256"] = design["k_diagnostic"]["strict_design_sha256"]
+            diagnostic = design["k_diagnostic"]
+            if "strict_design_sha256" in diagnostic:
+                effective["strict_backfill_control_sha256"] = diagnostic["strict_design_sha256"]
+            else:
+                effective["adaptive_control_design_sha256"] = diagnostic["adaptive_control_design_sha256"]
         write_json(attempt / "effective.json", effective)
         runner, scheduler = policy_args(job, components)
         runner += ["--trace", str(trace_path), "--out-dir", str(attempt),
