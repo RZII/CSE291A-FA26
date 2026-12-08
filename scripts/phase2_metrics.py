@@ -677,7 +677,7 @@ def audit_effective_config(effective, tasks, events, errors):
     if not isinstance(comparison, dict):
         return
     if effective.get("mode") not in {"fixture", "gpu"} or effective.get("stage") not in {
-        "smoke", "pilot", "development", "tuning", "final",
+        "smoke", "pilot", "development", "tuning", "k-diagnostic", "final",
     }:
         errors.append("effective.json: unknown mode or stage")
     if effective.get("mode") == "gpu":
@@ -696,6 +696,9 @@ def audit_effective_config(effective, tasks, events, errors):
             errors.append("final results require GPU measurements and the frozen test partition")
         if not effective.get("freeze_sha256"):
             errors.append("effective.json: final run does not identify frozen inputs")
+    if effective.get("stage") == "k-diagnostic" and (
+            effective.get("mode") != "gpu" or comparison.get("partition") != "development"):
+        errors.append("K diagnostic requires GPU measurements on the development partition")
     agent_cfg = comparison.get("agent_config")
     if not isinstance(agent_cfg, dict):
         return

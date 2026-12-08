@@ -22,6 +22,7 @@ from scripts.phase2_aws_prepare import pins_toml
 from scripts.phase2_c_table import mock_evidence, render
 from scripts.phase2_c_tuning_spec import ADAPTIVE_K_CONFIG, checked_toml, replay_agent_config
 from scripts.phase2_experiment import policy_args
+from scripts.phase2_metrics import audit_effective_config
 from scripts.phase2_plan import Blocked, digest, file_hash, make_design, write_json
 from scripts.phase2_runtime import component_refs
 from scripts.phase2_selection import check_candidates
@@ -235,6 +236,15 @@ def test_k_diagnostic_preserves_original_controls(tmp_path, monkeypatch):
     assert all(job["k"] == job["parameters"]["min_k"] == job["parameters"]["max_k"] == 1
                for job in first_phase["jobs"])
     assert digest(first_phase) != digest(design)
+    comparison = {key: {} for key in ("resource", "agent_config", "pins", "data_sha256", "environment")}
+    comparison["partition"] = first_phase["partition"]
+    effective = {"mode": first_phase["mode"], "stage": first_phase["stage"], "comparison": comparison}
+    errors = []
+    audit_effective_config(effective, [], [], errors)
+    assert not errors
+    comparison["partition"] = "test"
+    audit_effective_config(effective, [], [], errors)
+    assert errors == ["K diagnostic requires GPU measurements on the development partition"]
     spec["k_diagnostic"]["max_k"] = [1, 1]
     diagnostic.write_text(checked_toml(spec))
     with pytest.raises(Blocked, match="distinct"):
