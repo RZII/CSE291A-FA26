@@ -897,7 +897,8 @@ def audit_comparison(summaries):
         for group, members in by_group.items():
             if len(members) > 1:
                 errors.append(f"{scenario}/{rate}/repeat {repeat}: multiple final rows for group {group}")
-    dev_ids = set().union(*(observed_stage_ids[stage] for stage in ("pilot", "development", "tuning")))
+    dev_ids = set().union(*(observed_stage_ids[stage]
+                            for stage in ("pilot", "development", "tuning", "k-diagnostic")))
     leakage = observed_stage_ids["final"] & dev_ids
     if leakage:
         errors.append("task IDs occur in both development/tuning and final: " + ", ".join(sorted(leakage)))

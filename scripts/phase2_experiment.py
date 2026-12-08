@@ -19,7 +19,7 @@ from scripts.phase2_plan import Blocked, GROUPS, checked_plan, digest, make_desi
 from scripts.phase2_runtime import authorization, component_refs, final_freeze, gpu_environment
 
 ROOT = legacy.ROOT
-STAGES = ("smoke", "pilot", "development", "tuning", "final")
+STAGES = ("smoke", "pilot", "development", "tuning", "k-diagnostic", "final")
 
 
 @contextmanager

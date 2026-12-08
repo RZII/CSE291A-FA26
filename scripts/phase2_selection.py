@@ -119,7 +119,7 @@ def check_candidates(tuning: dict, fixed: dict) -> dict:
 
 def main() -> int:
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("command", choices=("baselines", "tuning"))
+    cli.add_argument("command", choices=("baselines", "tuning", "k-diagnostic"))
     cli.add_argument("--development", type=Path, required=True)
     cli.add_argument("--tuning", type=Path)
     cli.add_argument("--output", type=Path, required=True)
@@ -134,10 +134,10 @@ def main() -> int:
                     "development_split": dev_design["split"].get("development"), "control": control,
                     "candidates": cells, "inputs": inputs,
                     "rule": "mean correct-task throughput with equal light/queued weights; ties: mean timeouts, smaller K, profile ID"}
-        if args.command == "tuning":
+        if args.command in {"tuning", "k-diagnostic"}:
             if not args.tuning:
                 cli.error("tuning requires --tuning with valid GPU attempts")
-            tuning, tuning_comparison = workload_cells(args.tuning, "tuning")
+            tuning, tuning_comparison = workload_cells(args.tuning, args.command)
             # A/B integration may advance the code commit. Compare effective workload,
             # data, runtime, and all other environment settings, then record both pins.
             def controls(pairs):
@@ -147,9 +147,11 @@ def main() -> int:
             if controls(comparison) != controls(tuning_comparison):
                 raise Blocked("C tuning differs from the fixed-K development replay inputs, environment or controls")
             evidence = check_candidates(tuning, cells[baseline["fifo"]["profile"]]) | {
-                "stage": "tuning", "mode": "gpu", "candidates": tuning, "baseline": baseline["fifo"],
+                "stage": args.command, "mode": "gpu", "candidates": tuning, "baseline": baseline["fifo"],
                 "development_split": dev_design["split"].get("development"), "control": control,
                 "inputs": inputs | {"tuning_plan_sha256": file_hash(args.tuning / "plan.json")}}
+            if args.command == "k-diagnostic":
+                evidence |= {"status": "diagnostic", "chosen": None}
         if args.output.exists():
             raise ValueError(f"selection evidence already exists: {args.output}")
         args.output.parent.mkdir(parents=True, exist_ok=True)

@@ -22,7 +22,7 @@ from scripts.phase2_aws_prepare import pins_toml
 from scripts.phase2_c_table import mock_evidence, render
 from scripts.phase2_c_tuning_spec import ADAPTIVE_K_CONFIG, checked_toml, replay_agent_config
 from scripts.phase2_experiment import policy_args
-from scripts.phase2_plan import digest, file_hash, make_design, write_json
+from scripts.phase2_plan import Blocked, digest, file_hash, make_design, write_json
 from scripts.phase2_runtime import component_refs
 from scripts.phase2_selection import check_candidates
 
@@ -195,6 +195,55 @@ def test_builder_changes_four_things_and_d_accepts_the_result(tmp_path, monkeypa
         assert isinstance(gate, WorkingSetGate) and gate.budget == job["parameters"]["working_set_budget"]
         options = json.loads(scheduler[scheduler.index("--adaptive-config") + 1])
         assert AdaptiveKController(**options).config == options
+
+
+def test_k_diagnostic_preserves_original_controls(tmp_path, monkeypatch):
+    args = staged_development(tmp_path)
+    growth = formal_growth(tmp_path)
+    assert build(monkeypatch, args, "--task-gate-input", f"growth_table_path={growth}") == 0
+    original = make_design(args["--out"], "tuning")
+    original_path = tmp_path / "original-plan.json"
+    write_json(original_path, {"design": original, "design_sha256": digest(original)})
+    spec = tomllib.loads(args["--out"].read_text())
+    spec["k_diagnostic"] = {
+        "profile": "agentgate-b65536-r2",
+        "original_plan": {"path": str(original_path), "sha256": file_hash(original_path)},
+    }
+    diagnostic = tmp_path / "diagnostic.toml"
+    diagnostic.write_text(checked_toml(spec))
+    design = make_design(diagnostic, "k-diagnostic")
+    assert design["traces"] == original["traces"]
+    assert len(design["jobs"]) == 18
+    assert Counter(job["parameters"]["max_k"] for job in design["jobs"]) == {1: 6, 2: 6, 4: 6}
+    components = component_refs(design, tmp_path, {"agentgate"})
+    for job in design["jobs"]:
+        runner, scheduler = policy_args(job, components)
+        assert "--task-gate" in runner
+        options = json.loads(scheduler[scheduler.index("--adaptive-config") + 1])
+        controller = AdaptiveKController(**options)
+        assert controller.config["min_k"] == controller.k_current == 1
+        assert controller.config["max_k"] == job["parameters"]["max_k"]
+        assert job["parameters"]["working_set_budget"] == 65536
+        assert options["reuse_low"] == 0.6 and options["reuse_high"] == 0.85
+    with pytest.raises(Blocked, match="applies only"):
+        make_design(diagnostic, "tuning")
+    spec["k_diagnostic"]["max_k"] = [1]
+    diagnostic.write_text(checked_toml(spec))
+    first_phase = make_design(diagnostic, "k-diagnostic")
+    assert first_phase["traces"] == original["traces"]
+    assert len(first_phase["jobs"]) == 6
+    assert all(job["k"] == job["parameters"]["min_k"] == job["parameters"]["max_k"] == 1
+               for job in first_phase["jobs"])
+    assert digest(first_phase) != digest(design)
+    spec["k_diagnostic"]["max_k"] = [1, 1]
+    diagnostic.write_text(checked_toml(spec))
+    with pytest.raises(Blocked, match="distinct"):
+        make_design(diagnostic, "k-diagnostic")
+    spec["k_diagnostic"]["max_k"] = [1]
+    spec["scenario"]["mixed-queued"]["interval_s"] = 4.0
+    diagnostic.write_text(checked_toml(spec))
+    with pytest.raises(Blocked, match="differs from original"):
+        make_design(diagnostic, "k-diagnostic")
 
 
 @pytest.mark.parametrize("case,message", [

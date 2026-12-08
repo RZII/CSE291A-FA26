@@ -140,7 +140,7 @@ def profiles_for(stage: str, spec: dict, root: Path) -> list[dict]:
         ]
     if stage in {"smoke", "pilot", "development"}:
         return fifo + kv
-    if stage not in {"tuning", "final"}:
+    if stage not in {"tuning", "k-diagnostic", "final"}:
         raise ValueError(f"unknown stage {stage}")
     selections = spec.get("selections", {})
     split = spec.get("split", {})
@@ -148,7 +148,11 @@ def profiles_for(stage: str, spec: dict, root: Path) -> list[dict]:
     if (baseline.get("status") != "selected" or baseline.get("stage") != "development"
             or baseline.get("mode") != "gpu" or not baseline.get("candidates") or not baseline.get("inputs")):
         raise Blocked("D baseline selection needs a completed GPU development result")
-    if baseline.get("development_split") != split.get("development"):
+    baseline_split = baseline.get("development_split", {})
+    same_split = baseline_split == split.get("development")
+    if stage == "k-diagnostic":
+        same_split = baseline_split.get("sha256") == split.get("development", {}).get("sha256")
+    if not same_split:
         raise Blocked("D fixed baseline was selected on a different frozen development manifest")
     prior_controls = baseline.get("control", {})
     def runtime_pins(pins):
@@ -163,13 +167,26 @@ def profiles_for(stage: str, spec: dict, root: Path) -> list[dict]:
         if chosen not in (fifo if group == "fifo" else kv):
             raise Blocked(f"D {group} selection does not match the development candidate grid")
         base.append(chosen)
-    if stage == "tuning":
+    if stage in {"tuning", "k-diagnostic"}:
         kv_settings = base[1]["parameters"]
-        return [profile(f"agentgate-b{b}-r{i + 1}", "agentgate", 2, **kv_settings,
+        grid = [profile(f"agentgate-b{b}-r{i + 1}", "agentgate", 2, **kv_settings,
                         working_set_budget=b, reuse_low=low, reuse_high=high, min_k=1, max_k=4,
                         window_requests=20)
                 for b in (32768, 49152, 65536)
                 for i, (low, high) in enumerate(((0.4, 0.7), (0.6, 0.85)))]
+        if stage == "tuning":
+            return grid
+        reference = spec.get("k_diagnostic", {}).get("profile")
+        chosen = next((candidate for candidate in grid if candidate["profile"] == reference), None)
+        if chosen is None:
+            raise Blocked("k_diagnostic.profile must name a profile from the formal tuning grid")
+        caps = spec["k_diagnostic"].get("max_k", [4, 2, 1])
+        if (not isinstance(caps, list) or not caps
+                or any(type(cap) is not int or cap not in (1, 2, 4) for cap in caps)
+                or len(set(caps)) != len(caps)):
+            raise Blocked("k_diagnostic.max_k must contain distinct values from 1, 2 and 4")
+        return [profile(f"{reference}-k1-max{cap}", "agentgate", 1,
+                        **(chosen["parameters"] | {"max_k": cap})) for cap in caps]
     frozen = read_json(checked_file(root, selections.get("agentgate"), "C frozen AgentGate selection"))
     if frozen.get("status") != "frozen" or frozen.get("stage") != "tuning" or not frozen.get("reason"):
         raise Blocked("C AgentGate selection needs status=frozen, stage=tuning and a selection reason")
@@ -193,6 +210,8 @@ def make_design(path: Path, stage: str) -> dict:
     path = path.resolve()
     source = tomllib.loads(path.read_text())
     spec = source | {"resource": RESOURCES | source.get("resource", {}), "agent": AGENT | source.get("agent", {})}
+    if ("k_diagnostic" in source) != (stage == "k-diagnostic"):
+        raise Blocked("[k_diagnostic] is required and applies only to the k-diagnostic stage")
     root = path.parent
     mode = "fixture" if stage == "smoke" else "gpu"
     settings = spec["resource"]
@@ -258,8 +277,10 @@ def make_design(path: Path, stage: str) -> dict:
         required.add(("mixed", "high"))
     if stage not in {"smoke", "pilot"} and not required <= mixes_and_rates:
         raise Blocked(f"missing paired mix/rate conditions: {sorted(required - mixes_and_rates)}")
-    if stage == "tuning" and (mixes_and_rates != required or len(scenarios) != 2):
+    if stage in {"tuning", "k-diagnostic"} and (mixes_and_rates != required or len(scenarios) != 2):
         raise Blocked("tuning uses the paired mixed light and queued conditions")
+    if stage == "k-diagnostic" and repeats != 3:
+        raise Blocked("K diagnostic requires the original three paired repeats")
     if stage == "final" and not any(s.get("low_benefit") is True for s in scenarios.values()):
         raise Blocked("final matrix must identify a low-benefit scenario")
     if len(mixes_and_rates) != len(scenarios):
@@ -303,12 +324,38 @@ def make_design(path: Path, stage: str) -> dict:
                 jobs.append(profile | {"scenario": name, "mix": mix, "arrival_rate": rate, "replicate": repeat,
                                        "trace": key, "job_id": f"{key}--{profile['profile']}"})
     random.Random(spec["order_seed"]).shuffle(jobs)
-    return {"schema_version": 1, "stage": stage, "mode": mode, "repeats": repeats, "partition": partition,
+    design = {"schema_version": 1, "stage": stage, "mode": mode, "repeats": repeats, "partition": partition,
             "resource": settings, "agent": spec["agent"], "pins": spec.get("pins", {}),
             "components": spec.get("components", {}), "split": split, "selections": spec.get("selections", {}),
             "scenarios": scenarios, "seed": spec["seed"], "order_seed": spec["order_seed"],
             "repeat_decision": spec.get("repeat_decision"),
             "data_sha256": spec["data_sha256"], "traces": traces, "jobs": jobs}
+    if stage == "k-diagnostic":
+        diagnostic = source["k_diagnostic"]
+        original = read_json(checked_file(root, diagnostic.get("original_plan"), "original tuning plan"))
+        prior = original["design"]
+        checked_plan(prior, original)
+        if prior["stage"] != "tuning" or prior["mode"] != "gpu" or len(prior["jobs"]) != 36:
+            raise Blocked("K diagnostic requires the original 36-job GPU tuning plan")
+        def controls(value):
+            return {
+                **{key: value[key] for key in ("resource", "agent", "data_sha256", "traces",
+                                               "scenarios", "seed", "order_seed", "repeats")},
+                "pins": {k: v for k, v in value["pins"].items() if k != "project_commit"},
+                "split": {k: v["sha256"] for k, v in value["split"].items()},
+                "baseline": value["selections"]["baseline"]["sha256"],
+                "components": {name: {**{k: component.get(k) for k in ("kind", "factory", "sha256", "config")},
+                                       "inputs": {k: v["sha256"] for k, v in component.get("inputs", {}).items()}}
+                               for name, component in value["components"].items()},
+            }
+        if controls(design) != controls(prior):
+            raise Blocked("K diagnostic differs from original tuning controls or paired traces")
+        reference_jobs = [job for job in prior["jobs"] if job["profile"] == diagnostic["profile"]]
+        if (len(reference_jobs) != 6 or any(job["k"] != 2 or
+                job["parameters"] != (profiles[0]["parameters"] | {"max_k": 4}) for job in reference_jobs)):
+            raise Blocked("K diagnostic original profile is not the matched initial-K=2, max-K=4 control")
+        design["k_diagnostic"] = diagnostic
+    return design
 
 
 def checked_plan(design: dict, original: dict) -> str:
