@@ -85,6 +85,8 @@ def policy_args(job: dict, components: dict) -> tuple[list[str], list[str]]:
     if task_gate:
         component = components["task_gate"]
         options = component.get("config", {}) | {"working_set_budget": params["working_set_budget"]}
+        if "restore_credit_tokens" in params:
+            options["restore_credit_tokens"] = params["restore_credit_tokens"]
         runner += ["--task-gate", component["factory"], "--task-gate-config", json.dumps(options)]
         if "backfill_window" in params:
             runner += ["--backfill-window", str(params["backfill_window"]),

@@ -184,10 +184,19 @@ def profiles_for(stage: str, spec: dict, root: Path) -> list[dict]:
         diagnostic = spec["k_diagnostic"]
         if "adaptive_backfill" in diagnostic:
             mode = diagnostic["adaptive_backfill"]
-            if (mode not in ("standard", "elastic-tool") or reference != "agentgate-b65536-r2"
+            if (mode not in ("standard", "elastic-tool", "restore-credit") or reference != "agentgate-b65536-r2"
                     or "backfill" in diagnostic or "max_k" in diagnostic):
                 raise Blocked("adaptive backfill requires the matched b65536-r2 profile and the original K limits")
-            elastic = {"elastic_tool_reservation": True} if mode == "elastic-tool" else {}
+            elastic = {"elastic_tool_reservation": True} if mode != "standard" else {}
+            if mode == "restore-credit":
+                params = chosen["parameters"]
+                # Use the pinned request pool's unallocated headroom, once per working set.
+                credit = params["kv_budget"] - int(params["kv_budget"] * params["kv_headroom"])
+                options = params | {"backfill_window": 2, "backfill_max_skips": 2, **elastic}
+                return [base[0],
+                        profile(f"{reference}-elastic-original", "agentgate", chosen["k"], **options),
+                        profile(f"{reference}-elastic-credit", "agentgate", chosen["k"],
+                                **options, restore_credit_tokens=credit)]
             return [profile(f"{reference}-adaptive-backfill-{mode}", "agentgate", chosen["k"],
                             **chosen["parameters"], backfill_window=2, backfill_max_skips=2, **elastic)]
         caps = spec["k_diagnostic"].get("max_k", [4, 2, 1])
@@ -368,7 +377,7 @@ def make_design(path: Path, stage: str) -> dict:
                                for name, component in value["components"].items()},
             }
         actual_controls, original_controls = controls(design), controls(prior)
-        if diagnostic.get("adaptive_backfill") == "elastic-tool":
+        if diagnostic.get("adaptive_backfill") in {"elastic-tool", "restore-credit"}:
             actual_gate = actual_controls["components"]["task_gate"]
             prior_gate = original_controls["components"]["task_gate"]
             base = checked_file(root, diagnostic.get("base_gate"), "original working-set gate")
@@ -381,11 +390,12 @@ def make_design(path: Path, stage: str) -> dict:
         if actual_controls != original_controls:
             raise Blocked("K diagnostic differs from original tuning controls or paired traces")
         reference_jobs = [job for job in prior["jobs"] if job["profile"] == diagnostic["profile"]]
+        adaptive_profiles = [profile for profile in profiles if profile["group"] == "agentgate"]
+        variant_keys = {"backfill_window", "backfill_max_skips", "elastic_tool_reservation", "restore_credit_tokens"}
         if (len(reference_jobs) != 6 or any(job["k"] != 2 or
-                job["parameters"] != ({k: v for k, v in profiles[0]["parameters"].items()
-                                       if k not in {"backfill_window", "backfill_max_skips",
-                                                    "elastic_tool_reservation"}} | {"max_k": 4})
-                for job in reference_jobs)):
+                job["parameters"] != ({k: v for k, v in profile["parameters"].items()
+                                       if k not in variant_keys} | {"max_k": 4})
+                for job in reference_jobs for profile in adaptive_profiles)):
             raise Blocked("K diagnostic original profile is not the matched initial-K=2, max-K=4 control")
         if "adaptive_backfill" in diagnostic:
             diagnostic = diagnostic | {"adaptive_control_design_sha256": original["design_sha256"]}

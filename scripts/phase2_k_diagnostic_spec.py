@@ -17,8 +17,8 @@ def main():
     cli.add_argument("--max-k", type=int, choices=(1, 2, 4), action="append",
                      help="include only this cap; repeat to include several")
     cli.add_argument("--strict-k1-plan", type=Path, help="compare a backfill run to the existing strict K=1 plan")
-    cli.add_argument("--adaptive-backfill", choices=("standard", "elastic-tool"),
-                     help="derive one six-run group with the original Adaptive K and bounded backfill")
+    cli.add_argument("--adaptive-backfill", choices=("standard", "elastic-tool", "restore-credit"),
+                     help="derive a six-run adaptive arm or the 18-run FIFO/elastic/credit comparison")
     cli.add_argument("--backfill-window", type=int, default=2)
     cli.add_argument("--backfill-max-skips", type=int, default=2)
     cli.add_argument("--out", type=Path, required=True)
@@ -49,7 +49,7 @@ def main():
             if args.strict_k1_plan or args.max_k or (args.backfill_window, args.backfill_max_skips) != (2, 2):
                 raise Blocked("adaptive backfill uses the original K limits and the approved 2/2 bounds")
             spec["k_diagnostic"]["adaptive_backfill"] = args.adaptive_backfill
-            if args.adaptive_backfill == "elastic-tool":
+            if args.adaptive_backfill in {"elastic-tool", "restore-credit"}:
                 gate = spec["components"]["task_gate"]
                 spec["k_diagnostic"]["base_gate"] = reference(Path(gate["path"]))
                 spec["components"]["task_gate"] = gate | component(ELASTIC_GATE)

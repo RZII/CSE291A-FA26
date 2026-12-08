@@ -777,28 +777,52 @@ def audit_elastic_reservation(effective, lifecycle, errors):
     params = mapping(effective.get("parameters"))
     gate = mapping(mapping(effective.get("components")).get("task_gate"))
     enabled = params.get("elastic_tool_reservation") is True
-    if enabled != (gate.get("factory") == ELASTIC_GATE):
+    uses_elastic_gate = effective.get("group") != "fifo" and gate.get("factory") == ELASTIC_GATE
+    if enabled != uses_elastic_gate:
         errors.append("elastic tool reservation flag does not match the effective task gate")
+    cap = params.get("restore_credit_tokens")
+    if cap is not None and (not enabled or type(cap) is not int or cap < 0):
+        errors.append("invalid elastic restore credit")
+        cap = None
     parked = set()
-    count = 0
+    credits, reservations = {}, {}
+    peak = count = 0
     for event in lifecycle:
-        if event.get("event") != "working_set_update":
-            continue
         task, reason, source = event.get("task_id"), event.get("reason"), event.get("source")
+        tokens = event.get("working_set_tokens")
+        if event.get("event") != "working_set_update":
+            if event.get("event") == "task_admission_decision" and event.get("allowed") is True:
+                reservations[task] = tokens
+            continue
         if reason == "tool_wait:retained_context":
             if not enabled or source != "tool_start" or task in parked:
                 errors.append("unexpected elastic tool reservation reduction")
             parked.add(task)
             count += 1
+            if cap is not None:
+                previous = reservations.get(task)
+                if type(previous) is not int or type(tokens) is not int or not 0 < tokens < previous:
+                    errors.append("restore credit lacks a matching reservation decrease")
+                else:
+                    credits[task] = previous - tokens
+                    peak = max(peak, sum(credits.values()))
+                    if peak > cap:
+                        errors.append("elastic restore credit exceeds its configured cap")
         elif reason == "tool_wait:restore_estimate":
             if source not in {"tool_end", "tool_cancelled"} or task not in parked:
                 errors.append("elastic tool reservation restore lacks a matching reduction")
             parked.discard(task)
         elif source in {"request_prepared", "task_terminal"}:
             parked.discard(task)
+        if task not in parked:
+            credits.pop(task, None)
+        reservations[task] = tokens
     if parked:
         errors.append("elastic tool reservations were not restored or released")
-    return {"elastic_tool_reductions": count} if enabled else {}
+    result = {"elastic_tool_reductions": count} if enabled else {}
+    if cap is not None:
+        result["restore_credit_peak_tokens"] = peak
+    return result
 
 
 def analyze_run(run_dir):
@@ -917,7 +941,7 @@ def flatten(summary):
                 "context_overflow_requests", "unfinished_agents_peak", "working_set_peak_tokens",
                 "request_reservation_peak_tokens"):
         row[key] = summary["policy"][key]
-    for key in ("task_backfills", "task_backfill_limit_hits", "elastic_tool_reductions"):
+    for key in ("task_backfills", "task_backfill_limit_hits", "elastic_tool_reductions", "restore_credit_peak_tokens"):
         row[key] = summary["policy"].get(key, 0)
     for key in ("queue_s", "model_service_s", "first_token_s"):
         clean = key.removesuffix("_s")

@@ -6,8 +6,12 @@ from agent.working_set_gate import WorkingSetGate
 class ElasticWorkingSetGate(WorkingSetGate):
     """Discount only predicted future growth, and only during tool execution."""
 
-    def __init__(self, working_set_budget: int, growth_table_path: str):
+    def __init__(self, working_set_budget: int, growth_table_path: str, restore_credit_tokens: int | None = None):
         super().__init__(working_set_budget, growth_table_path)
+        if restore_credit_tokens is not None and (
+                type(restore_credit_tokens) is not int or not 0 <= restore_credit_tokens <= self.budget):
+            raise ValueError("restore credit must be a nonnegative integer within the working-set budget")
+        self.restore_credit_tokens = restore_credit_tokens
         self._prepared: dict[str, tuple[str, int]] = {}
         self._retained: dict[str, int] = {}
         self._before_tool: dict[str, int] = {}
@@ -37,6 +41,12 @@ class ElasticWorkingSetGate(WorkingSetGate):
             self._discard_request(task_id)
         elif kind == "tool_start":
             retained = self._retained.get(task_id)
+            if self.restore_credit_tokens is not None and retained is not None:
+                if task_id in self._before_tool:
+                    return self._state(task_id, "unchanged")
+                outstanding = sum(full - self._active[parked][1] for parked, full in self._before_tool.items())
+                remaining = self.restore_credit_tokens - outstanding
+                retained = max(retained, previous - remaining)
             if retained is not None and 0 < retained < previous:
                 self._before_tool[task_id] = previous
                 self._active[task_id] = (task_type, retained)

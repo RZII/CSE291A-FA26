@@ -144,14 +144,25 @@ def main() -> int:
                 return {pair: row | {"pins": {k: v for k, v in row["pins"].items() if k != "project_commit"}}
                         for pair, row in pairs.items()}
 
-            if controls(comparison) != controls(tuning_comparison):
-                raise Blocked("C tuning differs from the fixed-K development replay inputs, environment or controls")
-            evidence = check_candidates(tuning, cells[baseline["fifo"]["profile"]]) | {
+            historical_match = controls(comparison) == controls(tuning_comparison)
+            tuning_plan = read_json(args.tuning / "plan.json")
+            own_fifo = (args.command == "k-diagnostic" and tuning_plan["design"].get("k_diagnostic", {}).get(
+                "adaptive_backfill") == "restore-credit")
+            fifo_profile = baseline["fifo"]["profile"]
+            if own_fifo:
+                fixed = tuning.pop(fifo_profile)
+            else:
+                if not historical_match:
+                    raise Blocked("C tuning differs from the fixed-K development replay inputs, environment or controls")
+                fixed = cells[fifo_profile]
+            evidence = check_candidates(tuning, fixed) | {
                 "stage": args.command, "mode": "gpu", "candidates": tuning, "baseline": baseline["fifo"],
                 "development_split": dev_design["split"].get("development"), "control": control,
                 "inputs": inputs | {"tuning_plan_sha256": file_hash(args.tuning / "plan.json")}}
             if args.command == "k-diagnostic":
                 evidence |= {"status": "diagnostic", "chosen": None}
+            if own_fifo:
+                evidence |= {"same_matrix_fifo": fixed, "historical_runtime_matches": historical_match}
         if args.output.exists():
             raise ValueError(f"selection evidence already exists: {args.output}")
         args.output.parent.mkdir(parents=True, exist_ok=True)
