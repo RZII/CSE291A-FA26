@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import statistics
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -119,6 +120,9 @@ def export_round(attempt, job, design_sha, planned_trace):
     eager = "idle slots will be saved to prompt cache" in files["llama.log"]
     if eager == retain:
         raise ValueError("idle_slot_startup_evidence_mismatch")
+    if not re.search(r"llama_kv_cache: size = 9216\.00 MiB \(\s*65536 cells,.*K \(f16\):.*V \(f16\):",
+                     files["llama.log"]):
+        raise ValueError("missing_kv_precision_evidence")
     if (job["k"] != 1 or (params.get("retain_idle_slots") is True) != retain
             or (params.get("shared_growth") is True) != shared
             or job.get("group") != ("agentgate" if shared else "fifo")):
@@ -130,12 +134,7 @@ def export_round(attempt, job, design_sha, planned_trace):
     rate = job.get("arrival_rate")
     if rate != "queued":
         raise ValueError("unknown_arrival_rate")
-    # The cache profiler expects legacy job labels. This changes only its label,
-    # never a captured flag, input count, model response or timing measurement.
-    alias = f"mixed-{rate}-r{job['replicate']}--{'kv' if shared else 'fifo'}-k1"
-    if shared:
-        alias += f"-b{params['kv_budget']}-m{params['kv_margin_tokens']}-h900"
-    profile = profile_run(alias, files)
+    profile = profile_run(job["job_id"], files)
     scheduler, lifecycle = rows(files["scheduler.jsonl"]), rows(files["task_events.jsonl"])
     if not scheduler:
         raise ValueError("missing_scheduler_requests")
@@ -158,10 +157,13 @@ def export_round(attempt, job, design_sha, planned_trace):
                     or shared and budget != math.floor(params["kv_budget"] * params["kv_headroom"])):
                 raise ValueError("request_admission_budget_violation")
     requests = profile["requests"]
+    if any(not numeric(r["runtime_prompt_ms"]) or not numeric(r["runtime_decode_ms"]) for r in requests):
+        raise ValueError("missing_model_timings")
     long_requests = [row for row in requests if row.get("task_type") == "longqa"]
     continuations = [row for row in long_requests if int(row["step"]) > 1
                      and numeric(row["cache_n"]) and numeric(row["prompt_n"])]
     total_input = sum(row["cache_n"] + row["prompt_n"] for row in continuations)
+    cold = [r for r in continuations if r["cache_n"] == 0 and r["prompt_n"] >= 8192]
     means = {key: distribution(row.get(key) for row in requests)["mean"] for key in (
         "model_service_ms", "runtime_prompt_ms", "runtime_decode_ms", "service_minus_prompt_decode_ms",
         "request_ttft_ms", "ttft_minus_scheduler_queue_ms", "scheduler_queue_ms",
@@ -202,6 +204,14 @@ def export_round(attempt, job, design_sha, planned_trace):
         "context_overflow_requests": value(summary, "policy", "context_overflow_requests"),
         "prefix_peak_tokens": value(summary, "policy", "shared_prefix_peak_tokens"),
         "forced_slot_purges": files["llama.log"].count("purging slot "),
+        "kv_allocation_retries": files["llama.log"].count("failed to find free space in the KV cache"),
+        "uncached_long_continuations_8k": len(cold),
+        "uncached_long_continuations_8k_prompt_s": sum(r["runtime_prompt_ms"] for r in cold) / 1000,
+        "prompt_s_total": sum(r["runtime_prompt_ms"] for r in requests) / 1000,
+        "decode_s_total": sum(r["runtime_decode_ms"] for r in requests) / 1000,
+        "sampled_idle_slot_tokens_peak": value(summary, "resources", "idle_slot_tokens_peak"),
+        "sampled_total_slot_tokens_peak": value(summary, "resources", "slot_tokens_peak"),
+        "gpu_peak_mib": value(summary, "resources", "gpu_peak_mib"),
         "audit_warning_count": len(summary["audit"].get("warnings", [])),
         **{key + "_mean": val for key, val in means.items()},
         "request_ttft_p95_ms": distribution(row["request_ttft_ms"] for row in requests)["p95"],

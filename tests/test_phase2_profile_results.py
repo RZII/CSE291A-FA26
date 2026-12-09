@@ -95,7 +95,9 @@ def results(tmp_path):
             {"event": "task_terminal", "task_id": "dev1", "task_type": "longqa", "elapsed_s": .3,
              "arrival_s": 0., "correct": True, "status": "completed"},
         ])
-        log = "0.00.001.000 " + SECRET + "\n"
+        log = ("0.00.001.000 " + SECRET + "\n"
+               "0.00.001.500 llama_kv_cache: size = 9216.00 MiB ( 65536 cells,  36 layers,  8/1 seqs), "
+               "K (f16): 4608.00 MiB, V (f16): 4608.00 MiB\n")
         if not arm.endswith("-retain"):
             log += ("0.00.002.000 init: idle slots will be saved to prompt cache and cleared upon starting a new task\n"
                     "0.00.010.000 updating prompt cache\n"
@@ -184,6 +186,14 @@ def test_retained_arm_rejects_runtime_eager_offload_even_with_matching_command(r
     report = export_results(results)
     assert not report["valid"]
     assert report["error_counts"]["idle_slot_startup_evidence_mismatch"] == 1
+
+
+def test_export_rejects_kv_precision_drift(results):
+    path = attempt_for(results) / "llama.log"
+    path.write_text(path.read_text().replace("V (f16)", "V (q8_0)"))
+    report = export_results(results)
+    assert not report["valid"]
+    assert report["error_counts"]["missing_kv_precision_evidence"] == 1
 
 
 def test_pending_state_and_escaped_attempt_path_fail_closed(results):

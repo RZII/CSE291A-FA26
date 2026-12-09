@@ -126,12 +126,12 @@ def profile_run(name, files):
     lifecycle = rows(files["task_events.jsonl"])
     experiment = json.loads(files["experiment.json"])
     params = experiment["condition"]["params"]
-    match = re.search(r"--(fifo|kv)-k(\d+)(?:-b(\d+))?", name)
+    match = re.search(r"--(fifo|kv|shared-growth)-k(\d+)(?:-b(\d+))?", name)
     if match is None:
         raise ValueError(f"unrecognized development job: {name}")
     policy, k, budget = match.groups()
     k = int(k)
-    budget = int(budget) if budget else None
+    budget = int(budget) if budget else params.get("kv_budget") if policy == "shared-growth" else None
     rate = "queued" if "mixed-queued" in name else "light"
     group = f"{policy}-k{k}-b{budget or 'none'}-{rate}"
     by_request = defaultdict(dict)
