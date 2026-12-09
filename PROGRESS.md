@@ -31,3 +31,6 @@
 # 2026-12-07 · Adaptive K 回填与弹性预留
 
 离线检查 102 轮开发归档。选择仅在工具执行期间暂减预计增长，保留已观测上下文和请求级 KV 准入。新分支 `phase2-agentgate-elastic-admission` 从 `805a2fe` 派生，原策略仍默认，准备两组各六轮 Adaptive K 配对计划。详见 [诊断、实现和下一轮协议](role_d/elastic_admission.md)。
+# 2026-12-08 · Role D 最终开发集交付
+
+132 轮开发集 GPU 实验已归档，其中正式 90 轮、补充 42 轮。最后 18 轮为 FIFO K1、原弹性预留和 Restore Credit 各六轮的同批交错配对。Restore Credit 缩短排队长题服务、改善相对原弹性组的正确吞吐，恢复触发超额从 151 次降至 20 次。短题尾延迟恶化，候选未通过全部门槛，同批 FIFO 仍有更高正确吞吐。开发集优化结束。原协议没有可冻结的 AgentGate，留出集评估等待团队批准。 [最终交付](results/phase2-role-d-restore-credit/) · [英文表和图](results/phase2-role-d-restore-credit/report-and-slides.md) · [留出协议建议](role_d/heldout-protocol-proposal.md)

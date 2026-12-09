@@ -1,5 +1,9 @@
 # 英文报告整合
 
+## Phase 2 开发集英文材料
+
+最终报告和 PPT 可使用[英文结果总结、核心对比表和图表](../../results/phase2-role-d-restore-credit/report-and-slides.md)。Restore Credit 的主要比较基于最后 18 轮同批开发集配对。正式四组留出评估等待团队批准[协议调整](../heldout-protocol-proposal.md)。下文的正式结果导入器适用于原协议的最终测试矩阵。
+
 [当前 PDF 草稿](draft.pdf) 将正式 Phase 1、此前 AWS 复现和当前开放环评估方法纳入一个版式。本轮已核对团队的 内部正式 Phase 1 Report 正文、图表和附录。草稿为 Letter、四页双栏正文、一页参考文献。报告里的历史数字可追到 [历史复核](../phase1_review.md) 和 [逐轮 CSV](../historical/runs.csv)。新四组结果留待正式 GPU 测量。
 
 ## 复现当前 PDF

@@ -1,5 +1,9 @@
 # 成员 D 状态与续接记录
 
+## 最终开发集状态 · 2026-12-08
+
+原 90 轮正式开发实验与 42 轮补充诊断及机制评估均已归档。最后 18 轮已完成 GPU 验证和独立复算。Restore Credit 未通过全部质量门槛，也未综合超过同批 FIFO K1。没有合格 AgentGate 候选可按原协议冻结，留出评估等待团队批准单独的协议和 GPU 授权。下文为历史状态。 [最终结果](../results/phase2-role-d-restore-credit/) · [协议调整建议](heldout-protocol-proposal.md)
+
 状态日期为 2026 年 11 月 27 日（洛杉矶）。开发分支 `phase2-role-d` 基于 `origin/main` 的 `6844e8b791c1debe7a5941eedba934968f4470bd`。用 `git log -1 --oneline` 查看当前 D 提交。
 
 ## Deliverable A · 通过阶段本地复审

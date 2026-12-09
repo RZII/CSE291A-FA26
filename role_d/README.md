@@ -1,5 +1,11 @@
 # CSE 291A Phase 2 成员 D 交付
 
+## 最终开发集交付 · 2026-12-08
+
+已完成 132 轮开发集 GPU 实验，其中原正式实验 90 轮、补充诊断和机制评估 42 轮。最新 18 轮同批配对显示，Restore Credit 改善排队档长题服务和正确吞吐、减少恢复超额，同时恶化短题尾延迟。当前没有通过全部原质量门槛的 AgentGate 候选，原四组协议无法直接冻结最终配置。开发集机制优化已结束。
+
+[最终开发集版本和完整证据](../results/phase2-role-d-restore-credit/) · [英文报告和 PPT 图表](../results/phase2-role-d-restore-credit/report-and-slides.md) · [留出评估协议调整建议，待团队批准](heldout-protocol-proposal.md)
+
 [正式开发集基线 · 54 轮 GPU 结果与 C 交接](../results/phase2-d-development-20261207/README.md)
 
 [正式开发集调参 · 36 轮 GPU 结果与留出实验交接](../results/phase2-c-tuning-20261207/README.md)
