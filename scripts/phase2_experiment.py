@@ -124,11 +124,14 @@ def run_attempt(attempt: Path, design: dict, job: dict, sha: str, environment: d
                            "policy": policy, "comparison": common, "freeze_sha256": freeze_sha,
                            "components": components, "approval_sha256": digest(approval) if approval else None,
                            "cost_estimate_usd": None}
+        if design.get("profile_pilot") is True:
+            effective |= {"profile_pilot": True,
+                          "profile_reference_design_sha256": design["profile_reference_design_sha256"]}
         if "backfill_window" in job["parameters"]:
-            diagnostic = design["k_diagnostic"]
+            diagnostic = design.get("k_diagnostic", {})
             if "strict_design_sha256" in diagnostic:
                 effective["strict_backfill_control_sha256"] = diagnostic["strict_design_sha256"]
-            else:
+            elif not design.get("profile_pilot"):
                 effective["adaptive_control_design_sha256"] = diagnostic["adaptive_control_design_sha256"]
         write_json(attempt / "effective.json", effective)
         runner, scheduler = policy_args(job, components)

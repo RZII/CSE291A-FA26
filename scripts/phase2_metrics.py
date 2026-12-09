@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from scripts import cache_transfers
-from scripts.phase2_plan import ELASTIC_GATE
+from scripts.phase2_plan import ELASTIC_GATE, SHARED_GROWTH_GATE
 
 STATUSES = {"completed", "failed", "timeout", "rejected", "cancelled"}
 REQUEST_TERMINALS = {"request_end", "request_error", "request_cancel", "request_cancelled"}
@@ -272,6 +272,9 @@ def verify_runtime_and_scoring(run_dir, effective, trace, tasks, errors):
         for key, value in mapping(effective.get("parameters")).items():
             if params.get(key) != value:
                 errors.append(f"experiment.json: actual policy parameter {key} differs")
+        retain = mapping(effective.get("parameters")).get("retain_idle_slots", False)
+        if type(retain) is not bool or (experiment.get("llama_cmd") or []).count("--no-cache-idle-slots") != int(retain):
+            errors.append("experiment.json: retain_idle_slots differs from the runtime launch flag")
     if real:
         runtime = mapping(effective.get("runtime"))
         pins = mapping(comparison.get("pins"))
@@ -703,6 +706,11 @@ def audit_effective_config(effective, tasks, events, errors):
     if effective.get("stage") == "k-diagnostic" and (
             effective.get("mode") != "gpu" or comparison.get("partition") != "development"):
         errors.append("K diagnostic requires GPU measurements on the development partition")
+    if effective.get("profile_pilot") is True and (
+            effective.get("stage") != "pilot" or effective.get("mode") != "gpu"
+            or comparison.get("partition") != "development" or effective.get("freeze_sha256")
+            or not isinstance(effective.get("profile_reference_design_sha256"), str)):
+        errors.append("profile pilot requires unfrozen GPU engineering evidence on the development partition")
     agent_cfg = comparison.get("agent_config")
     if not isinstance(agent_cfg, dict):
         return
@@ -825,6 +833,75 @@ def audit_elastic_reservation(effective, lifecycle, errors):
     return result
 
 
+def audit_shared_growth(effective, lifecycle, errors):
+    """Verify the declared shared-reserve mechanism and its logged arithmetic."""
+    params = mapping(effective.get("parameters"))
+    gate = mapping(mapping(effective.get("components")).get("task_gate"))
+    enabled = params.get("shared_growth") is True
+    uses_shared_gate = effective.get("group") != "fifo" and gate.get("factory") == SHARED_GROWTH_GATE
+    if enabled != uses_shared_gate:
+        errors.append("shared growth flag does not match the effective task gate")
+    if not enabled:
+        return {}
+    expected = {"min_k": 1, "max_k": 1, "working_set_budget": 65536,
+                "backfill_window": 2, "backfill_max_skips": 2}
+    if (type(effective.get("k")) is not int or effective["k"] != 1
+            or any(type(params.get(key)) is not int or params[key] != value for key, value in expected.items())
+            or params.get("elastic_tool_reservation") or "restore_credit_tokens" in params):
+        errors.append("shared growth requires fixed K1, the 65536-token budget and 2/2 bounded backfill")
+    if effective.get("stage") not in {"k-diagnostic", "smoke"} and not (
+            effective.get("stage") == "pilot" and effective.get("profile_pilot") is True):
+        errors.append("shared growth is a development diagnostic, not a frozen final policy")
+    budget = params.get("working_set_budget")
+    active = {}
+    updates = prefix_peak = growth_peak = 0
+    for event in lifecycle:
+        task = event.get("task_id")
+        if event.get("event") == "task_admission_decision" and event.get("allowed") is True:
+            if task in active:
+                errors.append(f"{task}: duplicate shared-growth admission")
+            total = event.get("total_working_set_tokens")
+            solo = not active and event.get("reason") == "oversize_single"
+            if (type(total) is not int or total < 0 or type(budget) is not int
+                    or total > budget and not solo):
+                errors.append(f"{task}: shared-growth admission exceeds its logical budget")
+            active[task] = None  # Prefix/growth split is supplied by the next observation.
+        if event.get("event") == "task_terminal":
+            active.pop(task, None)
+        if event.get("event") != "working_set_update":
+            continue
+        updates += 1
+        keys = ("prefix_tokens", "remaining_growth_tokens", "total_prefix_tokens", "shared_growth_tokens",
+                "working_set_tokens", "total_working_set_tokens")
+        if any(type(event.get(key)) is not int or event[key] < 0 for key in keys):
+            errors.append(f"{task}: missing or invalid shared-growth observation")
+            continue
+        prefix, growth = event["prefix_tokens"], event["remaining_growth_tokens"]
+        if event.get("source") == "task_terminal":
+            active.pop(task, None)
+            if prefix or growth or event["working_set_tokens"]:
+                errors.append(f"{task}: released shared-growth task retains a reservation")
+        else:
+            if task not in active:
+                errors.append(f"{task}: shared-growth observation for an unadmitted task")
+            active[task] = (prefix, growth)
+        total_prefix, shared = event["total_prefix_tokens"], event["shared_growth_tokens"]
+        if (event["working_set_tokens"] != prefix + growth
+                or event["total_working_set_tokens"] != total_prefix + shared
+                or prefix > total_prefix or growth > shared):
+            errors.append(f"{task}: inconsistent shared-growth token arithmetic")
+        if all(value is not None for value in active.values()):
+            if (sum(value[0] for value in active.values()) != total_prefix
+                    or max((value[1] for value in active.values()), default=0) != shared):
+                errors.append(f"{task}: shared-growth aggregate differs from active task estimates")
+        prefix_peak = max(prefix_peak, total_prefix)
+        growth_peak = max(growth_peak, shared)
+    if active:
+        errors.append("shared-growth tasks were not released")
+    return {"shared_growth_updates": updates, "shared_prefix_peak_tokens": prefix_peak,
+            "shared_growth_reserve_peak_tokens": growth_peak}
+
+
 def analyze_run(run_dir):
     """Read immutable run inputs; preserve invalid evidence and return audit diagnostics."""
     run_dir = Path(run_dir)
@@ -841,6 +918,7 @@ def analyze_run(run_dir):
     tasks, start_event, end_event = task_lifecycle(lifecycle, planned, errors)
     backfill = audit_backfill(effective, lifecycle, errors)
     elastic = audit_elastic_reservation(effective, lifecycle, errors)
+    shared = audit_shared_growth(effective, lifecycle, errors)
     audit_effective_config(effective, tasks, events, errors)
     verify_grades(events, tasks, errors)
     verify_runtime_and_scoring(run_dir, effective, trace, tasks, errors)
@@ -909,7 +987,7 @@ def analyze_run(run_dir):
         "drain": {**drain, "runner_cancellation_cleanup_s": end_event.get("cancellation_cleanup_s")},
         "resources": resources,
         "cache": cache_metrics(run_dir, requests),
-        "policy": policy_metrics(scheduler, requests, timeline, effective, all_events) | backfill | elastic,
+        "policy": policy_metrics(scheduler, requests, timeline, effective, all_events) | backfill | elastic | shared,
         "task_rows": tasks,
         "request_rows": requests,
         "timeline": timeline,
@@ -941,7 +1019,8 @@ def flatten(summary):
                 "context_overflow_requests", "unfinished_agents_peak", "working_set_peak_tokens",
                 "request_reservation_peak_tokens"):
         row[key] = summary["policy"][key]
-    for key in ("task_backfills", "task_backfill_limit_hits", "elastic_tool_reductions", "restore_credit_peak_tokens"):
+    for key in ("task_backfills", "task_backfill_limit_hits", "elastic_tool_reductions", "restore_credit_peak_tokens",
+                "shared_growth_updates", "shared_prefix_peak_tokens", "shared_growth_reserve_peak_tokens"):
         row[key] = summary["policy"].get(key, 0)
     for key in ("queue_s", "model_service_s", "first_token_s"):
         clean = key.removesuffix("_s")

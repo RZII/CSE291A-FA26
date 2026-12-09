@@ -1,4 +1,4 @@
-"""Synthetic development tasks only. Exercise the bounded loan and real loopback scheduler."""
+"""Synthetic development tasks only. Exercise gate accounting and the real loopback scheduler."""
 import asyncio
 import json
 import os
@@ -11,7 +11,7 @@ from agent.events import EventLog
 from agent.open_loop import make_trace, run_open_loop
 from scripts.phase2_experiment import run_attempt
 from scripts.phase2_metrics import audit_elastic_reservation
-from scripts.phase2_plan import AGENT, ELASTIC_GATE, RESOURCES, digest
+from scripts.phase2_plan import AGENT, ELASTIC_GATE, RESOURCES, SHARED_GROWTH_GATE, digest
 
 
 @pytest.fixture
@@ -118,8 +118,12 @@ def write_trace(tmp_path, trace):
     return path
 
 
-@pytest.mark.parametrize('credit', [None, 50])
-def test_loopback_scheduler_with_synthetic_development_data(tmp_path, growth, credit, monkeypatch):
+@pytest.mark.parametrize('gate_kind,credit', [
+    pytest.param('elastic', None, id='elastic-original'),
+    pytest.param('elastic', 50, id='elastic-credit'),
+    pytest.param('shared-growth', None, id='shared-growth-k1'),
+])
+def test_loopback_scheduler_with_synthetic_development_data(tmp_path, growth, gate_kind, credit, monkeypatch):
     from agent import tasks as task_data
 
     data = tmp_path / 'synthetic-data'
@@ -143,11 +147,16 @@ def test_loopback_scheduler_with_synthetic_development_data(tmp_path, growth, cr
     params = {'working_set_budget': 1000, 'kv_budget': 2400, 'kv_headroom': .9, 'kv_margin_tokens': 256,
               'reuse_low': .6, 'reuse_high': .85, 'min_k': 1, 'max_k': 4, 'window_requests': 20,
               'elastic_tool_reservation': True, 'backfill_window': 2, 'backfill_max_skips': 2}
-    if credit is not None:
+    if gate_kind == 'shared-growth':
+        params.pop('elastic_tool_reservation')
+        params |= {'shared_growth': True, 'working_set_budget': 65536, 'min_k': 1, 'max_k': 1}
+    elif credit is not None:
         params['restore_credit_tokens'] = credit
-    job = {'group': 'agentgate', 'profile': 'fixture-elastic', 'k': 2, 'trace': 'synthetic', 'scenario': 'synthetic',
+    job = {'group': 'agentgate', 'profile': f'fixture-{gate_kind}', 'k': 1 if gate_kind == 'shared-growth' else 2,
+           'trace': 'synthetic', 'scenario': 'synthetic',
            'mix': 'short', 'arrival_rate': 'queued', 'replicate': 0, 'job_id': 'synthetic', 'parameters': params}
-    components = {'task_gate': {'factory': ELASTIC_GATE, 'config': {'growth_table_path': str(growth)}},
+    factory = SHARED_GROWTH_GATE if gate_kind == 'shared-growth' else ELASTIC_GATE
+    components = {'task_gate': {'factory': factory, 'config': {'growth_table_path': str(growth)}},
                   'adaptive_k': {'factory': 'agent.adaptive_k:AdaptiveKController'}}
     attempt = tmp_path/'attempt'
     attempt.mkdir()
@@ -156,9 +165,28 @@ def test_loopback_scheduler_with_synthetic_development_data(tmp_path, growth, cr
     summary = json.loads((attempt/'summary.json').read_text())
     assert summary['audit']['valid'] and summary['drain']['verified_idle']
     assert summary['tasks']['all']['counts']['completed'] == 3
-    assert summary['policy']['elastic_tool_reductions'] > 0
-    if credit is not None:
+    if gate_kind == 'shared-growth':
+        assert summary['policy']['shared_growth_updates'] > 0
+        assert summary['policy']['shared_prefix_peak_tokens'] > 0
+        assert summary['policy']['shared_growth_reserve_peak_tokens'] == 250
+        lifecycle = [json.loads(line) for line in (attempt/'task_events.jsonl').read_text().splitlines()]
+        updates = [row for row in lifecycle if row['event'] == 'working_set_update']
+        assert all(row['working_set_tokens'] == row['prefix_tokens'] + row['remaining_growth_tokens']
+                   and row['total_working_set_tokens'] == row['total_prefix_tokens'] + row['shared_growth_tokens']
+                   for row in updates)
+        transfers = [row for row in updates if row['reason'] == 'request_end:decoded_transferred']
+        assert len(transfers) == 6
+        released = [row for row in updates if row['source'] == 'task_terminal']
+        assert len(released) == 3
+        assert all(row['prefix_tokens'] == row['remaining_growth_tokens'] == row['working_set_tokens'] == 0
+                   for row in released)
+        assert updates[-1]['total_prefix_tokens'] == updates[-1]['shared_growth_tokens'] == 0
+    else:
+        assert summary['policy']['elastic_tool_reductions'] > 0
+    if gate_kind == 'elastic' and credit is not None:
         assert summary['policy']['restore_credit_peak_tokens'] == credit
     request_rows = summary['request_rows']
     assert len(request_rows) == 6
     assert all(r['decision_reason'] == 'within_budget' and r['active_request_tokens'] <= 2160 for r in request_rows)
+    if gate_kind == 'shared-growth':
+        assert all(row['k_current'] == 1 for row in request_rows)

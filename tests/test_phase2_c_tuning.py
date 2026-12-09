@@ -23,7 +23,7 @@ from scripts.phase2_c_table import mock_evidence, render
 from scripts.phase2_c_tuning_spec import ADAPTIVE_K_CONFIG, checked_toml, replay_agent_config
 from scripts.phase2_experiment import policy_args
 from scripts.phase2_metrics import audit_effective_config
-from scripts.phase2_plan import Blocked, digest, file_hash, make_design, write_json
+from scripts.phase2_plan import Blocked, SHARED_GROWTH_GATE, digest, file_hash, make_design, write_json
 from scripts.phase2_runtime import component_refs
 from scripts.phase2_selection import check_candidates
 
@@ -272,6 +272,78 @@ def test_k_diagnostic_preserves_original_controls(tmp_path, monkeypatch):
     diagnostic.write_text(checked_toml(spec))
     with pytest.raises(Blocked, match="differs from original"):
         make_design(diagnostic, "k-diagnostic")
+
+
+def shared_growth_diagnostic(tmp_path, monkeypatch):
+    args = staged_development(tmp_path)
+    growth = formal_growth(tmp_path)
+    assert build(monkeypatch, args, "--task-gate-input", f"growth_table_path={growth}") == 0
+    original = make_design(args["--out"], "tuning")
+    original_path = tmp_path / "original-tuning-plan.json"
+    write_json(original_path, {"design": original, "design_sha256": digest(original)})
+    spec = tomllib.loads(args["--out"].read_text())
+    gate = spec["components"]["task_gate"]
+    spec["k_diagnostic"] = {
+        "profile": "agentgate-b65536-r2", "adaptive_backfill": "shared-growth",
+        "original_plan": {"path": str(original_path), "sha256": file_hash(original_path)},
+        "base_gate": {"path": gate["path"], "sha256": gate["sha256"]},
+    }
+    source = ROOT / "agent/shared_growth_gate.py"
+    gate.update(factory=SHARED_GROWTH_GATE, path=str(source), sha256=file_hash(source))
+    return tmp_path / "shared-growth.toml", spec, original
+
+
+def test_shared_growth_plan_has_twelve_matched_development_only_jobs(tmp_path, monkeypatch):
+    path, spec, original = shared_growth_diagnostic(tmp_path, monkeypatch)
+    path.write_text(checked_toml(spec))
+    design = make_design(path, "k-diagnostic")
+    assert design["traces"] == original["traces"]
+    assert design["partition"] == "development"
+    assert len(design["jobs"]) == 12
+    assert Counter(job["profile"] for job in design["jobs"]) == {
+        "fifo-k1": 6, "agentgate-b65536-r2-shared-growth-k1": 6,
+    }
+    for trace in design["traces"]:
+        matched = [job for job in design["jobs"] if job["trace"] == trace]
+        assert {job["group"] for job in matched} == {"fifo", "agentgate"}
+        assert {job["k"] for job in matched} == {1}
+    gate = spec["components"]["task_gate"]
+    components = {"task_gate": gate | {"config": {"growth_table_path": gate["inputs"]["growth_table_path"]["path"]}},
+                  "adaptive_k": spec["components"]["adaptive_k"]}
+    for job in design["jobs"]:
+        runner, scheduler = policy_args(job, components)
+        if job["group"] == "fifo":
+            assert runner == scheduler == []
+            continue
+        params = job["parameters"]
+        assert params["shared_growth"] is True and params["working_set_budget"] == 65536
+        assert (params["min_k"], params["max_k"], params["backfill_window"], params["backfill_max_skips"]) == (1, 1, 2, 2)
+        assert params["reuse_low"] == .6 and params["reuse_high"] == .85
+        assert not params.get("elastic_tool_reservation") and "restore_credit_tokens" not in params
+        assert runner[runner.index("--task-gate") + 1] == SHARED_GROWTH_GATE
+        gate_instance = load_task_gate(SHARED_GROWTH_GATE, json.loads(runner[runner.index("--task-gate-config") + 1]))
+        assert gate_instance.budget == 65536
+        options = json.loads(scheduler[scheduler.index("--adaptive-config") + 1])
+        assert options["initial_k"] == options["min_k"] == options["max_k"] == 1
+
+
+@pytest.mark.parametrize("alteration", ["wrong-factory", "wrong-mode", "wrong-source", "wrong-input", "wrong-profile"])
+def test_shared_growth_plan_refuses_misbound_mode_factory_or_original_inputs(tmp_path, monkeypatch, alteration):
+    path, spec, _ = shared_growth_diagnostic(tmp_path, monkeypatch)
+    gate = spec["components"]["task_gate"]
+    if alteration == "wrong-factory":
+        gate["factory"] = TASK_GATE
+    elif alteration == "wrong-mode":
+        spec["k_diagnostic"]["adaptive_backfill"] = "standard"
+    elif alteration == "wrong-source":
+        gate.update(path=str(ROOT / "agent/working_set_gate.py"), sha256=file_hash(ROOT / "agent/working_set_gate.py"))
+    elif alteration == "wrong-input":
+        gate["inputs"]["growth_table_path"]["sha256"] = "f" * 64
+    elif alteration == "wrong-profile":
+        spec["k_diagnostic"]["profile"] = "agentgate-b49152-r2"
+    path.write_text(checked_toml(spec))
+    with pytest.raises(Blocked):
+        make_design(path, "k-diagnostic")
 
 
 @pytest.mark.parametrize("case,message", [

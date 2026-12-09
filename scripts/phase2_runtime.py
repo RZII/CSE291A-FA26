@@ -84,6 +84,8 @@ def gpu_environment(design: dict, spec_root: Path, server: Path | None, model: P
 
 def verify_runtime_log(log: str, p: dict) -> dict:
     # These labels were verified against the pre-existing AWS build 11669 logs.
+    if p.get("retain_idle_slots") is True and "idle slots will be saved to prompt cache" in log:
+        raise Blocked("runtime still saves idle slots despite the retention flag")
     init = re.search(r"initializing, n_slots = (\d+), n_ctx_slot = (\d+), kv_unified = 'true'", log)
     kv_ctx = re.search(r"llama_context: n_ctx\s+= (\d+)", log)
     kv_mib = re.search(r"CUDA0 KV buffer size\s*=\s*([\d.]+) MiB", log)

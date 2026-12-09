@@ -146,9 +146,11 @@ def main() -> int:
 
             historical_match = controls(comparison) == controls(tuning_comparison)
             tuning_plan = read_json(args.tuning / "plan.json")
-            own_fifo = (args.command == "k-diagnostic" and tuning_plan["design"].get("k_diagnostic", {}).get(
-                "adaptive_backfill") == "restore-credit")
+            diagnostic_mode = tuning_plan["design"].get("k_diagnostic", {}).get("adaptive_backfill")
+            own_fifo = args.command == "k-diagnostic" and diagnostic_mode in {"restore-credit", "shared-growth"}
             fifo_profile = baseline["fifo"]["profile"]
+            if diagnostic_mode == "shared-growth":
+                fifo_profile = "fifo-k1"
             if own_fifo:
                 fixed = tuning.pop(fifo_profile)
             else:
@@ -156,7 +158,7 @@ def main() -> int:
                     raise Blocked("C tuning differs from the fixed-K development replay inputs, environment or controls")
                 fixed = cells[fifo_profile]
             evidence = check_candidates(tuning, fixed) | {
-                "stage": args.command, "mode": "gpu", "candidates": tuning, "baseline": baseline["fifo"],
+                "stage": args.command, "mode": "gpu", "candidates": tuning, "baseline": fixed["profile"],
                 "development_split": dev_design["split"].get("development"), "control": control,
                 "inputs": inputs | {"tuning_plan_sha256": file_hash(args.tuning / "plan.json")}}
             if args.command == "k-diagnostic":

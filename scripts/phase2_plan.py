@@ -34,6 +34,7 @@ AGENT = {
 DIGEST = re.compile(r"[0-9a-f]{64}")
 LABEL = re.compile(r"[a-z0-9][a-z0-9-]*")
 ELASTIC_GATE = "agent.elastic_working_set_gate:ElasticWorkingSetGate"
+SHARED_GROWTH_GATE = "agent.shared_growth_gate:SharedGrowthGate"
 
 
 class Blocked(ValueError):
@@ -125,6 +126,16 @@ def profiles_for(stage: str, spec: dict, root: Path) -> list[dict]:
                   kv_budget=b, kv_margin_tokens=m, kv_headroom=h)
           for k, b, m, h in itertools.product((1, 2, 4), spec.get("kv_budgets", [spec["resource"]["ctx"]]),
                                              spec.get("kv_margins", [256]), spec.get("kv_headrooms", [0.9]))]
+    if spec.get("profile_pilot"):
+        if stage != "pilot" or spec.get("part_b_pilot"):
+            raise Blocked("profile_pilot is a separate development pilot, not a tuning or final matrix")
+        options = {"kv_budget": 65536, "kv_margin_tokens": 256, "kv_headroom": .9,
+                   "working_set_budget": 65536, "reuse_low": .6, "reuse_high": .85,
+                   "min_k": 1, "max_k": 1, "window_requests": 20,
+                   "backfill_window": 2, "backfill_max_skips": 2, "shared_growth": True}
+        return [profile("fifo-k1", "fifo", 1), profile("shared-growth-k1", "agentgate", 1, **options),
+                profile("fifo-k1-retain", "fifo", 1, retain_idle_slots=True),
+                profile("shared-growth-k1-retain", "agentgate", 1, **options, retain_idle_slots=True)]
     if spec.get("part_b_pilot"):
         if stage != "pilot":
             raise Blocked("part_b_pilot is an engineering pilot, not a tuning or final matrix")
@@ -184,9 +195,15 @@ def profiles_for(stage: str, spec: dict, root: Path) -> list[dict]:
         diagnostic = spec["k_diagnostic"]
         if "adaptive_backfill" in diagnostic:
             mode = diagnostic["adaptive_backfill"]
-            if (mode not in ("standard", "elastic-tool", "restore-credit") or reference != "agentgate-b65536-r2"
+            if (mode not in ("standard", "elastic-tool", "restore-credit", "shared-growth")
+                    or reference != "agentgate-b65536-r2"
                     or "backfill" in diagnostic or "max_k" in diagnostic):
                 raise Blocked("adaptive backfill requires the matched b65536-r2 profile and the original K limits")
+            if mode == "shared-growth":
+                options = chosen["parameters"] | {"min_k": 1, "max_k": 1, "backfill_window": 2,
+                                                    "backfill_max_skips": 2, "shared_growth": True}
+                return [profile("fifo-k1", "fifo", 1),
+                        profile(f"{reference}-shared-growth-k1", "agentgate", 1, **options)]
             elastic = {"elastic_tool_reservation": True} if mode != "standard" else {}
             if mode == "restore-credit":
                 params = chosen["parameters"]
@@ -240,6 +257,13 @@ def make_design(path: Path, stage: str) -> dict:
     spec = source | {"resource": RESOURCES | source.get("resource", {}), "agent": AGENT | source.get("agent", {})}
     if ("k_diagnostic" in source) != (stage == "k-diagnostic"):
         raise Blocked("[k_diagnostic] is required and applies only to the k-diagnostic stage")
+    if "profile_pilot" in source and type(source["profile_pilot"]) is not bool:
+        raise Blocked("profile_pilot must be a boolean")
+    profile_pilot = source.get("profile_pilot") is True
+    shared_mode = source.get("k_diagnostic", {}).get("adaptive_backfill") == "shared-growth" or profile_pilot
+    shared_factory = source.get("components", {}).get("task_gate", {}).get("factory") == SHARED_GROWTH_GATE
+    if shared_mode != shared_factory or shared_factory and not (stage == "k-diagnostic" or profile_pilot and stage == "pilot"):
+        raise Blocked("shared-growth diagnostic mode requires the SharedGrowthGate factory exclusively")
     root = path.parent
     mode = "fixture" if stage == "smoke" else "gpu"
     settings = spec["resource"]
@@ -278,7 +302,10 @@ def make_design(path: Path, stage: str) -> dict:
             raise ValueError(f"invalid request budget profile {profile['profile']}")
     catalog = task_catalog()
     split = spec.get("split", {})
-    if stage in {"smoke", "pilot"}:
+    if profile_pilot:
+        dev, _ = manifests(root, split, need_test=False)
+        pool_ids, partition = set(dev), "development"
+    elif stage in {"smoke", "pilot"}:
         # B's engineering pilot uses the same first-ten-per-type allowlist as
         # its historical growth table. It does not define C's formal split.
         pool_ids = {task_id for task_id, t in catalog.items()
@@ -358,6 +385,51 @@ def make_design(path: Path, stage: str) -> dict:
             "scenarios": scenarios, "seed": spec["seed"], "order_seed": spec["order_seed"],
             "repeat_decision": spec.get("repeat_decision"),
             "data_sha256": spec["data_sha256"], "traces": traces, "jobs": jobs}
+    if profile_pilot:
+        original_ref = source.get("profile_reference_plan")
+        original = read_json(checked_file(root, original_ref, "profile pilot reference tuning plan"))
+        prior = original["design"]
+        checked_plan(prior, original)
+        if (prior["stage"] != "tuning" or prior["mode"] != "gpu" or prior["partition"] != "development"
+                or len(prior["jobs"]) != 36):
+            raise Blocked("profile pilot requires the original 36-run development tuning plan")
+        reference_jobs = [job for job in prior["jobs"] if job["profile"] == "agentgate-b65536-r2"]
+        expected_reference = {key: value for key, value in profiles[1]["parameters"].items()
+                              if key not in {"shared_growth", "backfill_window", "backfill_max_skips"}}
+        expected_reference["max_k"] = 4
+        if len(reference_jobs) != 6 or any(job["k"] != 2 or job["parameters"] != expected_reference
+                                           for job in reference_jobs):
+            raise Blocked("profile pilot requires the frozen b65536-r2 request and growth settings")
+        queued = {name: value for name, value in prior["scenarios"].items()
+                  if value["mix"] == "mixed" and value["arrival_rate"] == "queued"}
+        if (len(queued) != 1 or scenarios != queued or next(iter(queued.values())) != {
+                "mix": "mixed", "arrival_rate": "queued", "interval_s": 3.0,
+                "gsm8k": 5, "hotpotqa": 5, "longqa": 10}
+                or any(design[key] != prior[key] for key in ("resource", "agent", "data_sha256", "seed", "order_seed"))
+                or set(split) != {"development", "audit"}
+                or any(split[key]["sha256"] != prior["split"][key]["sha256"] for key in split)):
+            raise Blocked("profile pilot must replay D's original queued development workload and split")
+        reference_traces = {digest(value) for name, value in prior["traces"].items()
+                            if name.startswith(next(iter(queued)) + "-r")}
+        if len(reference_traces) != 1 or any(digest(value) not in reference_traces for value in traces.values()):
+            raise Blocked("profile pilot arrival trace differs from D's frozen development trace")
+        actual_components = design["components"]
+        prior_components = prior["components"]
+        def component_control(record):
+            return {key: record.get(key) for key in ("kind", "factory", "sha256", "config")}
+        if component_control(actual_components.get("adaptive_k", {})) != component_control(prior_components["adaptive_k"]):
+            raise Blocked("profile pilot must retain the frozen production adaptive controller and configuration")
+        gate = actual_components["task_gate"]
+        old_gate = prior_components["task_gate"]
+        actual_source = checked_file(root, gate, "profile pilot SharedGrowthGate")
+        if (gate.get("kind") != "production" or actual_source != Path(__file__).resolve().parents[1] / "agent/shared_growth_gate.py"
+                or gate.get("config") != old_gate.get("config")
+                or set(gate.get("inputs", {})) != {"growth_table_path"}
+                or gate["inputs"]["growth_table_path"]["sha256"] != old_gate["inputs"]["growth_table_path"]["sha256"]):
+            raise Blocked("profile pilot must pin SharedGrowthGate with D's original frozen growth table")
+        checked_file(root, gate["inputs"]["growth_table_path"], "profile pilot frozen growth table")
+        design |= {"profile_pilot": True, "profile_reference_plan": original_ref,
+                   "profile_reference_design_sha256": original["design_sha256"]}
     if stage == "k-diagnostic":
         diagnostic = source["k_diagnostic"]
         original = read_json(checked_file(root, diagnostic.get("original_plan"), "original tuning plan"))
@@ -377,21 +449,28 @@ def make_design(path: Path, stage: str) -> dict:
                                for name, component in value["components"].items()},
             }
         actual_controls, original_controls = controls(design), controls(prior)
-        if diagnostic.get("adaptive_backfill") in {"elastic-tool", "restore-credit"}:
+        if diagnostic.get("adaptive_backfill") in {"elastic-tool", "restore-credit", "shared-growth"}:
             actual_gate = actual_controls["components"]["task_gate"]
             prior_gate = original_controls["components"]["task_gate"]
             base = checked_file(root, diagnostic.get("base_gate"), "original working-set gate")
             source = Path(__file__).resolve().parents[1] / "agent/working_set_gate.py"
-            if (actual_gate["factory"] != ELASTIC_GATE or base.resolve() != source
+            expected_factory = (SHARED_GROWTH_GATE if diagnostic["adaptive_backfill"] == "shared-growth"
+                                else ELASTIC_GATE)
+            if (actual_gate["factory"] != expected_factory or base.resolve() != source
                     or file_hash(base) != prior_gate["sha256"]):
-                raise Blocked("elastic tool reservation requires the pinned original gate and elastic factory")
+                raise Blocked("diagnostic reservation adapter requires the pinned original gate and matching factory")
+            if expected_factory == SHARED_GROWTH_GATE:
+                actual_source = checked_file(root, design["components"]["task_gate"], "shared-growth source")
+                if actual_source != Path(__file__).resolve().parents[1] / "agent/shared_growth_gate.py":
+                    raise Blocked("shared-growth factory must pin its production source file")
             # The adapter identity is the only component change. Compare its config and inputs below.
             actual_gate.update(factory=prior_gate["factory"], sha256=prior_gate["sha256"])
         if actual_controls != original_controls:
             raise Blocked("K diagnostic differs from original tuning controls or paired traces")
         reference_jobs = [job for job in prior["jobs"] if job["profile"] == diagnostic["profile"]]
         adaptive_profiles = [profile for profile in profiles if profile["group"] == "agentgate"]
-        variant_keys = {"backfill_window", "backfill_max_skips", "elastic_tool_reservation", "restore_credit_tokens"}
+        variant_keys = {"backfill_window", "backfill_max_skips", "elastic_tool_reservation", "restore_credit_tokens",
+                        "shared_growth"}
         if (len(reference_jobs) != 6 or any(job["k"] != 2 or
                 job["parameters"] != ({k: v for k, v in profile["parameters"].items()
                                        if k not in variant_keys} | {"max_k": 4})

@@ -133,9 +133,13 @@ async def run_open_loop(
             raise ValueError("gate observation/release must return an object or null")
         state = state or {}
         check_estimates(state)
+        shared = {key: state[key] for key in ("prefix_tokens", "remaining_growth_tokens",
+                                             "total_prefix_tokens", "shared_growth_tokens",
+                                             "shared_active_tasks", "prefix_source") if key in state}
         write("working_set_update", offer, source=source, active_tasks=len(active), decision_ms=decision_ms,
               working_set_tokens=state.get("working_set_tokens"),
-              total_working_set_tokens=state.get("total_working_set_tokens"), reason=state.get("reason"))
+              total_working_set_tokens=state.get("total_working_set_tokens"), reason=state.get("reason"),
+              **shared)
 
     def observe(event: dict):
         nonlocal gate_failure

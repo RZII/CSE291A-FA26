@@ -181,6 +181,9 @@ def run_one(run_dir: Path, run: dict, tasks: list[str], args, *, phase2: dict | 
                  *itertools.chain.from_iterable(flag(p[k]) for k, flag in PLACEMENT_FLAGS.items() if k in p)]
     if phase2:
         llama_cmd += ["--host", "127.0.0.1"]
+        if p.get("retain_idle_slots") is True:
+            # Keep the prompt cache enabled. Only disable eager idle-slot offload.
+            llama_cmd.append("--no-cache-idle-slots")
     scheduler_cmd = [sys.executable, str(ROOT / "scheduler.py"), "--k", str(p["k"]),
                      "--queue-capacity", "4096", "--max-connections", "4096",  # never reject: failures must come from the model side
                      "--network-timeout", str(args.network_timeout), "--queue-budget", "86400",
