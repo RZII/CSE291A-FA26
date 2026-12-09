@@ -1,5 +1,9 @@
 # Phase 2 Part B: request concurrency and context growth
 
+The [profile and four-arm development pilot](../results/phase2-profile-optimization/README.md)
+investigate task admission and idle-slot transfers. These experimental settings
+leave the formal controller, growth table and selection criteria unchanged.
+
 Use [growth-development.json](growth-development.json) with A's production
 task gate for C's tuning runs. The table and the adaptive request controller
 are B's two inputs to the experiment.

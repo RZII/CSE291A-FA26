@@ -146,3 +146,9 @@ def test_archive_profile_cli_preserves_source_and_refuses_overwrite(tmp_path):
     assert archive.read_bytes() == before
     with pytest.raises(FileExistsError):
         main(["--archive", str(archive), "--output", str(output)])
+    small = tmp_path / "summary.json"
+    assert main(["--archive", str(archive), "--output", str(small), "--summary-only"]) == 0
+    summary = json.loads(small.read_text())
+    assert "runs" not in summary and "request_id" not in small.read_text()
+    assert summary["serial_runs_aligned"] == 1
+    assert summary["groups"]["fifo-k1-bnone-queued"]["cache"]["outside_update_save_lines"] == 2

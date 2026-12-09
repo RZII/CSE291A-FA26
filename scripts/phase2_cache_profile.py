@@ -345,8 +345,24 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--summary-only", action="store_true",
+                        help="save group averages without request IDs, log lines, or timestamps")
     args = parser.parse_args(argv)
     result = profile_archive(args.archive)
+    if args.summary_only:
+        runs = result.pop("runs")
+        serial = [run for run in runs if run["alignment"]["serial_k1"]]
+        result["serial_runs_aligned"] = len(serial)
+        result["unmatched_operations"] = sum(sum(run["alignment"]["unmatched_operations"].values())
+                                             for run in serial)
+        for group in result["groups"].values():
+            group["requests"] = group["request_metrics"]["model_service_ms"]["n"]
+            for key in ("makespan_s", "correct_per_min"):
+                group[key] = group[key]["mean"]
+            for key in ("cache", "request_metrics"):
+                group[key] = {name: dist["mean"] for name, dist in group[key].items()}
+            del group["task_metrics"]
+        result["aggregation"] = "per-request means for request_metrics, per-run means for cache, makespan and goodput"
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("x", encoding="utf-8") as stream:
         json.dump(result, stream, indent=2, sort_keys=True, allow_nan=False)
