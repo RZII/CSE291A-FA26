@@ -111,8 +111,8 @@ def check_candidates(tuning: dict, fixed: dict) -> dict:
                              "fixed_short_success_p95_s": fixed_p95}
     eligible = [cell for name, cell in tuning.items() if all(checks[name][r]["passed"] for r in RATES)]
     if eligible:
-        chosen = min(eligible, key=lambda cell: (rank(cell)[0], cell["profile"]["parameters"]["working_set_budget"],
-                                                cell["profile"]["parameters"]["reuse_low"]))
+        chosen = min(eligible, key=lambda cell: (rank(cell)[0], cell["profile"]["parameters"].get("working_set_budget", 0),
+                                                cell["profile"]["parameters"].get("reuse_low", 0)))
         return {"status": "eligible", "chosen": chosen["profile"], "checks": checks}
     return {"status": "no-eligible-candidate", "chosen": None, "checks": checks}
 

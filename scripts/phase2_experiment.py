@@ -91,6 +91,8 @@ def policy_args(job: dict, components: dict) -> tuple[list[str], list[str]]:
         if "backfill_window" in params:
             runner += ["--backfill-window", str(params["backfill_window"]),
                        "--backfill-max-skips", str(params["backfill_max_skips"])]
+    if job["group"] == "slot-aware":
+        scheduler += ["--slots", str(params["np"]), "--erase-finished"]
     if adaptive:
         component = components["adaptive_k"]
         options = component.get("config", {}) | {

@@ -20,7 +20,10 @@ GROUPS = {
     "adaptive-k": ("kv-admission", False, True),
     "working-set": ("kv-admission", True, False),
     "agentgate": ("kv-admission", True, True),
+    "slot-aware": ("slot-aware", False, False),
 }
+# 每个 slot 独立一块 KV（不共享池）。3 x 21760 = 65280 token，不超过共享池的 65536。
+SPLIT_SLOTS = {"np": 3, "ctx": 65280, "kv_unified": False, "retain_idle_slots": True}
 RESOURCES = {
     "ctx": 65536, "np": 8, "cache_ram": 8192, "ngl": 99, "kv_offload": True, "fit": "off", "lv": 4,
     "agents": 16, "task_queue_capacity": 64, "request_queue_capacity": 64, "request_connections": 128,
@@ -126,6 +129,12 @@ def profiles_for(stage: str, spec: dict, root: Path) -> list[dict]:
                   kv_budget=b, kv_margin_tokens=m, kv_headroom=h)
           for k, b, m, h in itertools.product((1, 2, 4), spec.get("kv_budgets", [spec["resource"]["ctx"]]),
                                              spec.get("kv_margins", [256]), spec.get("kv_headrooms", [0.9]))]
+    if spec.get("slot_pilot"):
+        if stage != "pilot" or spec.get("part_b_pilot") or spec.get("profile_pilot"):
+            raise Blocked("slot_pilot is a separate development pilot, not a tuning or final matrix")
+        # 同一批题、同一条到达轨迹：基线 / 只换服务器 / 换服务器 + slot 调度。
+        return [profile("fifo-k1", "fifo", 1), profile("fifo-k1-split3", "fifo", 1, **SPLIT_SLOTS),
+                profile("slot-aware-k1-split3", "slot-aware", 1, **SPLIT_SLOTS)]
     if spec.get("profile_pilot"):
         if stage != "pilot" or spec.get("part_b_pilot"):
             raise Blocked("profile_pilot is a separate development pilot, not a tuning or final matrix")
@@ -260,6 +269,9 @@ def make_design(path: Path, stage: str) -> dict:
     if "profile_pilot" in source and type(source["profile_pilot"]) is not bool:
         raise Blocked("profile_pilot must be a boolean")
     profile_pilot = source.get("profile_pilot") is True
+    if "slot_pilot" in source and type(source["slot_pilot"]) is not bool:
+        raise Blocked("slot_pilot must be a boolean")
+    slot_pilot = source.get("slot_pilot") is True
     shared_mode = source.get("k_diagnostic", {}).get("adaptive_backfill") == "shared-growth" or profile_pilot
     shared_factory = source.get("components", {}).get("task_gate", {}).get("factory") == SHARED_GROWTH_GATE
     if shared_mode != shared_factory or shared_factory and not (stage == "k-diagnostic" or profile_pilot and stage == "pilot"):
@@ -294,15 +306,16 @@ def make_design(path: Path, stage: str) -> dict:
         raise ValueError("candidate grid generates repeated profile IDs")
     for profile in profiles:
         params = profile["parameters"]
-        if profile["k"] > settings["np"] or params.get("max_k", 0) > settings["np"]:
+        slots = params.get("np", settings["np"])
+        if profile["k"] > slots or params.get("max_k", 0) > slots:
             raise ValueError("request concurrency exceeds runtime slots")
-        if profile["group"] != "fifo" and (
+        if profile["group"] not in ("fifo", "slot-aware") and (
                 not 0 < params["kv_budget"] <= settings["ctx"] or params["kv_margin_tokens"] < 0
                 or not 0 < params["kv_headroom"] <= 1):
             raise ValueError(f"invalid request budget profile {profile['profile']}")
     catalog = task_catalog()
     split = spec.get("split", {})
-    if profile_pilot:
+    if profile_pilot or slot_pilot:
         dev, _ = manifests(root, split, need_test=False)
         pool_ids, partition = set(dev), "development"
     elif stage in {"smoke", "pilot"}:
@@ -385,6 +398,8 @@ def make_design(path: Path, stage: str) -> dict:
             "scenarios": scenarios, "seed": spec["seed"], "order_seed": spec["order_seed"],
             "repeat_decision": spec.get("repeat_decision"),
             "data_sha256": spec["data_sha256"], "traces": traces, "jobs": jobs}
+    if slot_pilot:
+        design["slot_pilot"] = True
     if profile_pilot:
         original_ref = source.get("profile_reference_plan")
         original = read_json(checked_file(root, original_ref, "profile pilot reference tuning plan"))

@@ -35,7 +35,12 @@ argument_parser.add_argument("--log", default="work/requests_minimal.jsonl")
 argument_parser.add_argument("--adaptive-k", help="B controller factory as module:callable (Phase 2)")
 argument_parser.add_argument("--adaptive-config", default="{}", help="JSON keyword arguments for the controller")
 argument_parser.add_argument("--phase2-status", action="store_true", help="allow loopback quiescence probes")
-argument_parser.add_argument("--policy", choices=["fifo", "kv-admission"], default="fifo")
+argument_parser.add_argument("--policy", choices=["fifo", "kv-admission", "slot-aware"], default="fifo")
+argument_parser.add_argument("--slots", type=int, default=3, help="slot-aware：server 的 slot 数（-np），每个 slot 独立 KV")
+argument_parser.add_argument("--erase-finished", action="store_true",
+                             help="slot-aware：任务结束后清空它的 slot（server 需要 --slot-save-path）")
+argument_parser.add_argument("--recompute-below", type=int, default=0,
+                             help="slot-aware：任务上下文小于这么多 token 时不复用 slot 缓存、整段重算（0 = 关闭）")
 argument_parser.add_argument("--kv-budget", type=int, default=0, help="共享 KV 池总 token 数；kv-admission 必填")
 argument_parser.add_argument("--kv-margin-tokens", type=int, default=256, help="每个在途请求额外预留的 token 数")
 argument_parser.add_argument("--kv-headroom", type=float, default=0.90, help="准入最多预留总 KV 预算的这一比例")
@@ -44,6 +49,8 @@ if arguments.k < 1:
     argument_parser.error("--k must be positive")
 if arguments.policy == "kv-admission" and arguments.kv_budget < 1:
     argument_parser.error("kv-admission requires positive --kv-budget")
+if arguments.policy == "slot-aware" and not 1 <= arguments.k <= arguments.slots:
+    argument_parser.error("slot-aware requires 1 <= --k <= --slots")
 if arguments.kv_margin_tokens < 0 or not 0 < arguments.kv_headroom <= 1:
     argument_parser.error("--kv-margin-tokens must be nonnegative and --kv-headroom must be in (0, 1]")
 
@@ -73,7 +80,12 @@ queue_wait_budget_seconds = arguments.queue_budget  # baseline 里相当于不�
 log_path = Path(arguments.log)
 model_origin = urllib.parse.urlunsplit((*urllib.parse.urlsplit(model_url)[:2], "", "", ""))
 
-waiting_queue = queue.Queue(maxsize=queue_capacity)
+if arguments.policy == "slot-aware":
+    # 等待队列换成按 slot 表挑请求的版本，其余流程不变（见 slot_policy.py）。
+    from slot_policy import SlotAwareQueue, SlotTable
+    waiting_queue = SlotAwareQueue(queue_capacity, SlotTable(arguments.slots, recompute_below=arguments.recompute_below))
+else:
+    waiting_queue = queue.Queue(maxsize=queue_capacity)
 connection_slots = threading.BoundedSemaphore(maximum_connections)
 admission_lock = threading.Lock()
 stopping = threading.Event()
@@ -362,7 +374,39 @@ def call_model(request_record):
     return status_code, response_bytes
 
 
+def observe_slot(record, raw):
+    """slot-aware：从模型回复里读出这个任务现在占多少 token、是否已给出最终回答。"""
+    try:
+        event = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return
+    if not isinstance(event, dict):
+        return
+    timings = event.get("timings")
+    if isinstance(timings, dict):
+        record["policy_slot_tokens"] = sum(int(timings.get(key) or 0) for key in ("cache_n", "prompt_n", "predicted_n"))
+    for choice in event.get("choices") or []:
+        if isinstance(choice, dict) and choice.get("finish_reason"):
+            record["policy_finish_reason"] = choice["finish_reason"]
+
+
+def release_slot(record):
+    """slot-aware：请求结束后更新 slot 表；任务结束则（可选）让 server 清空该 slot。"""
+    index = waiting_queue.request_done(record)
+    if index is None or not arguments.erase_finished:
+        return
+    try:
+        request = urllib.request.Request(f"{model_origin}/slots/{index}?action=erase", data=b"", method="POST")
+        with urllib.request.urlopen(request, timeout=min(5.0, network_timeout_seconds)) as response:
+            response.read()
+        waiting_queue.slot_cleared(index)
+    except (OSError, ValueError) as error:
+        print("清空 slot 失败（不影响正确性，只是之后多一次拷贝）：", index, error, flush=True)
+
+
 def observe_backend(record, raw):
+    if arguments.policy == "slot-aware":
+        observe_slot(record, raw)
     if adaptive is None:
         return
     try:
@@ -470,6 +514,8 @@ def scheduler_worker(worker_number):
         finally:
             if kv_admission is not None:
                 kv_admission.release(request_record["policy_ticket"], request_record)
+            if arguments.policy == "slot-aware":
+                release_slot(request_record)
             finished_notice = request_record["notice"]
             finished_notice.set()
             request_record["worker_done"].set()
@@ -616,7 +662,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             self.send_header("X-Request-ID", request_record["request_id"])
             self.end_headers()  # 不写 Content-Length：转发完就关闭连接，Agent 读到连接关闭即结束
             for line in request_record["stream"]:
-                if adaptive is not None and line.startswith(b"data:"):
+                if (adaptive is not None or arguments.policy == "slot-aware") and line.startswith(b"data:"):
                     observe_backend(request_record, line[5:].strip())
                 self.wfile.write(line)
                 self.wfile.flush()

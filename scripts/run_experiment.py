@@ -176,8 +176,13 @@ def run_one(run_dir: Path, run: dict, tasks: list[str], args, *, phase2: dict | 
         if not phase2:
             path.unlink(missing_ok=True)
     model_flag = "-m" if phase2 and phase2["mode"] == "gpu" else "-hf"
+    # kv_unified = false：每个 slot 独立一块 KV。清空 slot 的接口要求 server 带 --slot-save-path。
+    kv_flags = ["-kvu"]
+    if not p.get("kv_unified", True):
+        (run_dir / "slot-save").mkdir(exist_ok=True)
+        kv_flags = ["-no-kvu", "--slot-save-path", str(run_dir / "slot-save")]
     llama_cmd = [*shlex.split(args.llama_cmd), model_flag, args.model, "--jinja", "--port", str(LLAMA_PORT),
-                 "-c", str(p["ctx"]), "-np", str(p["np"]), "-kvu", "--metrics", "--cache-ram", str(p["cache_ram"]),
+                 "-c", str(p["ctx"]), "-np", str(p["np"]), *kv_flags, "--metrics", "--cache-ram", str(p["cache_ram"]),
                  *itertools.chain.from_iterable(flag(p[k]) for k, flag in PLACEMENT_FLAGS.items() if k in p)]
     if phase2:
         llama_cmd += ["--host", "127.0.0.1"]

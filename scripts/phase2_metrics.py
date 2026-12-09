@@ -275,11 +275,16 @@ def verify_runtime_and_scoring(run_dir, effective, trace, tasks, errors):
         retain = mapping(effective.get("parameters")).get("retain_idle_slots", False)
         if type(retain) is not bool or (experiment.get("llama_cmd") or []).count("--no-cache-idle-slots") != int(retain):
             errors.append("experiment.json: retain_idle_slots differs from the runtime launch flag")
+        unified = mapping(effective.get("parameters")).get("kv_unified", True)
+        if type(unified) is not bool or ("-no-kvu" in (experiment.get("llama_cmd") or [])) == unified:
+            errors.append("experiment.json: kv_unified differs from the runtime launch flag")
     if real:
         runtime = mapping(effective.get("runtime"))
         pins = mapping(comparison.get("pins"))
         verified = mapping(runtime.get("runtime_verified"))
-        chosen = mapping(comparison.get("resource"))
+        # 一个组可以在自己的参数里改写 slot 数和 KV 总量（slot_pilot 的独立 slot 组）。
+        chosen = mapping(comparison.get("resource")) | {
+            key: value for key, value in mapping(effective.get("parameters")).items() if key in ("np", "ctx")}
         for key in ("model_sha256", "llama_version", "props", "runtime_verified", "source_base_commit",
                     "gpu", "python_version", "os_platform"):
             if not runtime.get(key) or runtime[key] != experiment.get(key):
