@@ -326,7 +326,13 @@ def make_design(path: Path, stage: str) -> dict:
             raise ValueError(f"invalid request budget profile {profile['profile']}")
     catalog = task_catalog()
     split = spec.get("split", {})
-    if profile_pilot or slot_pilot:
+    if slot_pilot and source.get("slot_pilot_partition", "development") == "test":
+        # 方法在开发集上定稿后，同一套 slot pilot 流程在留出的测试集上跑（先过 C 的泄漏检查）。
+        _, test = manifests(root, split, need_test=True)
+        pool_ids, partition = set(test), "test"
+    elif profile_pilot or slot_pilot:
+        if source.get("slot_pilot_partition", "development") != "development":
+            raise Blocked("slot_pilot_partition must be development or test")
         dev, _ = manifests(root, split, need_test=False)
         pool_ids, partition = set(dev), "development"
     elif stage in {"smoke", "pilot"}:

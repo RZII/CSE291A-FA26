@@ -70,6 +70,18 @@ def test_arms_and_workloads_can_be_named_in_the_spec(tmp_path):
             make_design(path, "pilot")
 
 
+def test_the_same_pilot_can_run_on_the_held_out_split(tmp_path):
+    pins = read_json(REFERENCE)["design"]["pins"] | {"project_commit": "f" * 40}
+    scenarios = dict([parse_scenario("mixed-queued=mixed,queued,3.0,20,20,10")])
+    path = tmp_path / "test.toml"
+    path.write_text(checked_toml(slot_spec(pins, repeats=1, scenarios=scenarios, partition="test")))
+    design = make_design(path, "pilot")
+    held_out = {row["task_id"] for row in read_json(ROOT / "role_c/test.json")["tasks"]}
+    development = {row["task_id"] for row in read_json(ROOT / "role_c/development.json")["tasks"]}
+    drawn = {row["task_id"] for row in design["traces"]["mixed-queued-r0"]["tasks"]}
+    assert design["partition"] == "test" and drawn == held_out and not drawn & development
+
+
 def test_slot_aware_group_passes_slot_count_and_erase_to_the_scheduler():
     job = {"group": "slot-aware", "k": 1, "parameters": SPLIT_SLOTS}
     assert policy_args(job, {}) == ([], ["--slots", "3", "--erase-finished"])
