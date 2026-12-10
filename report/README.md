@@ -16,8 +16,8 @@ uv run --group analysis python report/make_figures.py
 cd report && latexmk -pdf main.tex
 ```
 
-The first command needs the raw runs under `explore/pilot/results/slot-study/` (it picks up `test-s29x/` too once
-those exist). It writes `data/runs.json` and `figures/{breakdown,arms,latency_cdf}.pdf`.
+The first command needs the raw runs under `explore/pilot/results/slot-study/`, or pass another directory as its
+argument after extracting `results/phase2-slot-aware/raw/*.tar.xz` there. It writes `data/runs.json` and `figures/{breakdown,arms,latency_cdf}.pdf`.
 
 ## Where each number comes from
 
@@ -29,6 +29,7 @@ those exist). It writes `data/runs.json` and `figures/{breakdown,arms,latency_cd
 | Resident / displacing requests, requests that waited over 30 s | `data/runs.json`: `requests_resident`, `requests_displacing`, `requests_waited_over_30s` (from `scheduler.jsonl`) |
 | Task shape (steps and final context per task type) | request rows of the seed-291 baseline run (`analyze_run`), see hand-over notes |
 | Ranges across seeds (prompt processing, movement, generated tokens) | `data/runs.json`, rows `dev140-s291/292/293` |
+| Table 5, section 5.6 (held-out) | facts 9; `uv run python -m scripts.phase2_slot_results --results <test dirs> --json` (saved as `data/test_rows.json`); `data/runs.json` rows `test-s29x` |
 | All-task p50 / p95 | facts 6.1; `data/runs.json`: `all_p50`, `all_p95` |
 | Memory, decision time | facts 7; `data/runs.json`: `gpu_peak_mib`, `kv_tokens_peak`, `host_rss_peak_mib`, `decision_ms_*` |
 | 20-task numbers (light load, the caught case, repeat determinism) | facts 6.4, 8; `data/pilot_rows.json` |
@@ -40,5 +41,6 @@ those exist). It writes `data/runs.json` and `figures/{breakdown,arms,latency_cd
 
 ## Still open
 
-Search `main.tex` for `\pending` and `\pd`: abstract (one sentence), Table 5 and its interpretation, conclusion
-(one sentence), appendix (final location of the raw runs). All wait for facts section 9.
+No placeholders are left in `main.tex`. Held-out numbers (Table 5 and section 5.6) come from facts section 9 and
+from `data/runs.json` rows `test-s291/292/293` (`service_s`, `cache_saves`, `all_mean`, `short_*`, `long_*`,
+`host_rss_peak_mib`, `requests_waited_over_30s`); lost / won from `data/test_rows.json` (`correct_tasks`).

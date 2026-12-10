@@ -24,7 +24,9 @@ sys.path.insert(0, str(ROOT))
 from scripts.phase2_metrics import analyze_run  # noqa: E402
 from scripts.phase2_plan import read_json  # noqa: E402
 
-STUDY = ROOT / "explore/pilot/results/slot-study"
+# Where the run directories are. Default: the working copy used during the study. To rebuild from the archive,
+# extract results/phase2-slot-aware/raw/*.tar.xz into one directory and pass it as the first argument.
+STUDY = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "explore/pilot/results/slot-study"
 OUT = ROOT / "report"
 DIRS = ["dev140-s291", "dev140-s292", "dev140-s293", "mixes-s291", "test-s291", "test-s292", "test-s293"]
 
@@ -64,7 +66,10 @@ def load():
                 "steps": len(requests),
                 "makespan_s": s["throughput"]["makespan_s"],
                 "tasks_per_min": 60 * s["throughput"]["completed_per_s"],
-                "all_p50": everyone["p50"], "all_p95": everyone["p95"],
+                "all_p50": everyone["p50"], "all_p95": everyone["p95"], "all_mean": everyone.get("mean"),
+                **{f"{g}_{q}": s["tasks"][g]["latency"]["all"]["end_to_end_s"][q] for g in ("short", "long")
+                   for q in ("p50", "p95") if s["tasks"][g]["counts"]["offered"]},
+                "status_counts": {k: v for k, v in counts.items() if v},
                 "service_s": service, "prefill_s": prefill, "generation_s": generation,
                 "other_s": service - prefill - generation,
                 "prompt_tokens_computed": sum(r["prompt_n"] or 0 for r in requests),

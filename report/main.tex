@@ -40,12 +40,18 @@ serve such agents with llama.cpp on one 24\,GB GPU under a fixed KV-cache budget
 FIFO baseline shows that its memory problem is not a full cache: 55\% of the server's time goes to processing
 prompts, more than half of it avoidable recomputation, and to moving idle contexts between GPU and host memory,
 because a shared KV pool cannot keep an idle task's context in place. Our policy makes two changes. The server gives each of three slots its own KV region, within the same
-budget, and the scheduler prefers the request whose task context is already resident in a slot. On 140 development
-tasks arriving every 3\,s, makespan falls by 36--43\% over three arrival orders (throughput $\times$1.57--1.78),
-with the same amount of work, no measurable loss in correctness, no failed tasks, and lower latency for short and
-long tasks alike. The best tuned simple baseline, FIFO with two concurrent requests, reaches $-19\%$; per-slot KV
-with FIFO order, a fixed cache policy, reaches $-17\%$. With short contexts or light load the policy changes
-almost nothing, as the mechanism predicts. \pending{one sentence on the held-out test set}
+budget, and the scheduler prefers the request whose task context is already resident in a slot. How much this
+helps depends on how much long-context work is queued. On 140 development tasks arriving every 3\,s, a heavily
+overloaded workload, makespan falls by 36--43\% over three arrival orders (throughput $\times$1.57--1.78), with
+the same amount of work, no measurable loss in correctness, no failed tasks, and lower latency for short and long
+tasks alike; the best tuned simple baseline there, FIFO with two concurrent requests, reaches $-19\%$, and per-slot
+KV with FIFO order, a fixed cache policy, $-17\%$. On 50 held-out tasks, run once with the arms fixed beforehand,
+the direction holds but the gain is smaller: makespan falls by 11\% and 12\% for the two arrival orders where both
+arms did equal work (30\% for the third, where the baseline generated more output), server time by 25\%,
+correctness is identical, and tuned FIFO with two concurrent requests is comparable in makespan and latency. The
+held-out workload carries about ten times less long-context work, which is our explanation for the smaller gain;
+we did not test it with a matched-load run. With short contexts or light load the policy changes almost nothing,
+as the mechanism predicts.
 \end{abstract}
 
 \section{Question}
@@ -65,10 +71,11 @@ between GPU and host memory.
 \item \textbf{Policy} (\S\ref{sec:design}). One KV region per slot plus a request order that prefers resident
 contexts: about 150 lines in the scheduler and a different slot layout on the server, with no change to the
 model or the KV budget.
-\item \textbf{Evidence} (\S\ref{sec:results}). A 36--43\% shorter makespan on the mixed workload against FIFO, and a
-clear margin over tuned fixed-concurrency baselines and over the fixed cache policy; little or no benefit where
-contexts are short or load is light; a check that the gain does not come from doing less work, including one case
-where it partly did.
+\item \textbf{Evidence} (\S\ref{sec:results}). On an overloaded development workload, a 36--43\% shorter
+makespan against FIFO and a clear margin over tuned fixed-concurrency baselines and over the fixed cache policy;
+on a lighter held-out workload, an 11--12\% shorter makespan at matched work (30\% in one run where the
+baseline did more), 25\% less server time, and no advantage over the tuned baseline in makespan; little or no benefit where contexts are short or load is light; a check that the
+gain does not come from doing less work, including one case where it partly did.
 \end{itemize}
 
 \paragraph{Related work.} InferCept~\cite{infercept} studies the same pattern, requests that pause for a tool, in
@@ -291,8 +298,10 @@ seconds. Lost / won: tasks answered correctly only by the baseline / only by the
 \section{Results}\label{sec:results}
 
 \subsection{Main comparison}
-Table~\ref{tab:main} compares the method with the FIFO baseline on the 140-task mixed workload with one arrival
-every 3\,s, a rate at which a queue builds. Makespan falls by 40\%, 43\% and 36\% for the three arrival orders
+Table~\ref{tab:main} compares the method with the FIFO baseline on the 140-task development workload with one
+arrival every 3\,s. At this rate the baseline needs about twice the arrival window in server time (834--947\,s
+against 417\,s), so a deep queue builds; \S\ref{sec:heldout} gives the result on a less loaded held-out
+workload, where the gain is smaller. Makespan falls by 40\%, 43\% and 36\% for the three arrival orders
 (mean 40\%), which is 1.66, 1.78 and 1.57 times the baseline's completed tasks per minute. The method completes
 all 140 tasks in every run; the baseline misses the 600\,s deadline on two tasks with seed 292. Median latency
 over all tasks falls from 66--263\,s to 39--85\,s and the 95th percentile from 398--470\,s to 126--185\,s.
@@ -420,8 +429,9 @@ and 16), so we read them as ``no meaningful change''. This is
 the second low-benefit case. At an intermediate rate of one arrival every 8\,s on the 140 tasks, an earlier
 exploratory harness (not the audited runner, and with a 66,048-token budget) measured a makespan of 1178.7\,s
 against 1136.7\,s ($-3.6\%$) and short-task p95 of 16.7\,s against 13.7\,s; we cite it only as supporting
-evidence. The benefit therefore grows with load: about zero when requests rarely overlap, 36--43\% once a queue
-forms. \S\ref{sec:heldout} repeats the rate comparison on held-out tasks with the audited runner.
+evidence. The benefit therefore grows with load: about zero when requests rarely overlap, 36--43\% on this
+development workload once a deep queue forms. \S\ref{sec:heldout} repeats the rate comparison on held-out tasks
+with the audited runner, and shows a smaller gain (11--12\% at matched work) at a load between these two.
 
 \subsection{Memory, overhead and fairness}
 \paragraph{Memory stays bounded.} The KV buffer is allocated at start-up and never grows: 9,180\,MiB for the
@@ -479,37 +489,91 @@ the commit used for the development runs.
 \begin{table*}[t]
 \centering\small
 \setlength{\tabcolsep}{4.5pt}
-\begin{tabular}{@{}llccccrcccc@{}}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llcccrrccccc@{}}
 \toprule
-Workload & Arm & Done & Fail & Correct & Steps & Makespan (s) & Tasks/min & Short p50 / p95 & Long p50 / p95 & Lost / won \\
+Workload & Arm & Done & Correct & Steps & Makespan (s) & Server time (s) & Saves & Mean lat. (s) & Short p50 / p95 & Long p50 / p95 & Lost / won \\
 \midrule
-3\,s, seed 291 & FIFO $K{=}1$ & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & -- \\
- & FIFO $K{=}2$ & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
- & Fixed cache & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
- & Slot-aware & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
-3\,s, seed 292 & FIFO $K{=}1$ & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & -- \\
- & FIFO $K{=}2$ & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
- & Fixed cache & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
- & Slot-aware & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
-3\,s, seed 293 & FIFO $K{=}1$ & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & -- \\
- & FIFO $K{=}2$ & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
- & Fixed cache & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
- & Slot-aware & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
-8\,s, seed 291 & FIFO $K{=}1$ & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & -- \\
- & FIFO $K{=}2$ & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
- & Fixed cache & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
- & Slot-aware & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
+3\,s, seed 291 & FIFO $K{=}1$ & 49/50 & 31 & 158 & 248.8 & 240.4 & 141 & 39.3 & 27 / 44 & 58 / 183 & -- \\
+ & FIFO $K{=}2$ & 50/50 & 31 & 150 & 193.4 ($-22\%$) & 289.8 ($+21\%$) & 132 & 15.6 & 10 / 19 & 22 / 87 & 0 / 0 \\
+ & Fixed cache & 50/50 & 31 & 150 & 193.3 ($-22\%$) & 166.4 ($-31\%$) & 90 & 17.6 & 9 / 26 & 28 / 94 & 0 / 0 \\
+ & Slot-aware & 50/50 & 31 & 149 & 174.3 ($-30\%$) & 143.6 ($-40\%$) & 23 & 15.1 & 8 / 38 & 23 / 62 & 0 / 0 \\
+\addlinespace
+3\,s, seed 292 & FIFO $K{=}1$ & 50/50 & 31 & 149 & 230.2 & 192.4 & 121 & 18.2 & 11 / 22 & 24 / 99 & -- \\
+ & FIFO $K{=}2$ & 50/50 & 31 & 140 & 194.9 ($-15\%$) & 206.3 ($+7\%$) & 110 & 11.0 & 8 / 15 & 11 / 62 & 0 / 0 \\
+ & Fixed cache & 50/50 & 32 & 150 & 210.7 ($-8\%$) & 165.1 ($-14\%$) & 75 & 15.9 & 9 / 21 & 21 / 82 & 0 / 1 \\
+ & Slot-aware & 50/50 & 31 & 149 & 204.9 ($-11\%$) & 144.9 ($-25\%$) & 17 & 12.8 & 7 / 16 & 23 / 69 & 0 / 0 \\
+\addlinespace
+3\,s, seed 293 & FIFO $K{=}1$ & 50/50 & 31 & 150 & 231.6 & 203.1 & 136 & 16.5 & 11 / 21 & 23 / 90 & -- \\
+ & FIFO $K{=}2$ & 50/50 & 32 & 149 & 221.8 ($-4\%$) & 256.2 ($+26\%$) & 122 & 12.3 & 8 / 13 & 15 / 74 & 0 / 1 \\
+ & Fixed cache & 50/50 & 31 & 158 & 207.6 ($-10\%$) & 166.9 ($-18\%$) & 70 & 14.2 & 8 / 15 & 20 / 75 & 0 / 0 \\
+ & Slot-aware & 50/50 & 31 & 158 & 203.0 ($-12\%$) & 152.2 ($-25\%$) & 8 & 11.9 & 7 / 12 & 18 / 60 & 0 / 0 \\
+\addlinespace
+8\,s, seed 291 & FIFO $K{=}1$ & 50/50 & 31 & 149 & 398.2 & 185.8 & 109 & 10.6 & 7 / 11 & 14 / 57 & -- \\
+ & FIFO $K{=}2$ & 50/50 & 32 & 157 & 397.5 ($0\%$) & 233.6 ($+26\%$) & 103 & 11.4 & 7 / 11 & 14 / 61 & 0 / 1 \\
+ & Fixed cache & 50/50 & 31 & 150 & 397.9 ($0\%$) & 149.3 ($-20\%$) & 40 & 9.7 & 6 / 9 & 15 / 52 & 0 / 0 \\
+ & Slot-aware & 50/50 & 31 & 149 & 397.7 ($0\%$) & 139.6 ($-25\%$) & 0 & 9.3 & 6 / 9 & 14 / 50 & 0 / 0 \\
 \bottomrule
-\end{tabular}
-\caption{\pending{held-out results, 50 test tasks, 4 arms $\times$ 4 workloads; runs in progress.} Same columns as
-Table~\ref{tab:main}.}
+\end{tabular}}
+\caption{Held-out test set: all 50 test tasks, four arms, four workloads, each run once. Percentages are against FIFO $K{=}1$ on the same trace. \emph{Server time}: total time the server spent on requests. \emph{Saves}: contexts written to host memory. \emph{Mean lat.}: mean task latency from arrival to finish; p50 / p95 in seconds. The one task not done (FIFO $K{=}1$, seed 291) ended with a truncated model answer; no arm had a timeout.}
 \label{tab:heldout}
 \end{table*}
 
-\pending{Interpretation, to be written from Table~\ref{tab:heldout} only: (i) does the makespan reduction against
-\arm{fifo-k1} and against \arm{fifo-k2} hold on unseen tasks at 3\,s arrivals, for all three orders; (ii) the
-8\,s result as the audited arrival-rate comparison; (iii) done, fail, correct and steps per arm, with the
-lost/won counts; (iv) any run that failed its audit.}
+Table~\ref{tab:heldout} gives all 16 runs. Every run passed its audit and none was retried.
+
+\paragraph{The direction holds; the gain is smaller.} At 3\,s arrivals the method's makespan is 30\%, 11\% and
+12\% below the baseline's (mean 18\%), against 40\%, 43\% and 36\% on development. It has the shortest makespan for
+two of the three arrival orders. For seed 292 the tuned baseline is faster (194.9\,s against 204.9\,s).
+
+\paragraph{The tuned baseline is competitive here.} FIFO with $K{=}2$ gains 22\%, 15\% and 4\% (mean 14\%), and
+its mean task latency is close to the method's (15.6, 11.0, 12.3\,s against 15.1, 12.8, 11.9\,s; baseline 39.3,
+18.2, 16.5\,s). The fixed cache policy is close as well ($-22\%$, $-8\%$, $-10\%$). On this workload we therefore
+do not claim that the method beats the tuned baseline in makespan or latency: it is at least as fast for two of
+three orders, and slower for one.
+
+\paragraph{The mechanism behaves as on development.} What the method still clearly reduces is the server's work.
+Server time falls by 40\%, 25\% and 25\% (240.4 to 143.6\,s, 192.4 to 144.9\,s, 203.1 to 152.2\,s), while FIFO
+$K{=}2$ uses \emph{more} server time than the baseline ($+21\%$, $+7\%$, $+26\%$): it is faster because two
+requests run at once, not because less redundant work is done. Context saves drop from 121--141 per run to 8--23,
+and the time that is neither prompt processing nor generation from 33--50\,s to about 2\,s. Prompt processing
+changes little (33--39\,s to 29--32\,s), because on this workload the baseline has almost nothing to recompute: it
+computes 90--102K prompt tokens per run and the method 100--107K. Peak GPU memory is
+13,592--13,600\,MiB against 13,676\,MiB, tokens held in slots peak at 24K--38K of 65,280, and the server's peak
+host memory is 1.2--1.7\,GiB against 9.0--9.1\,GiB. One scheduling decision takes 0.02\,ms on average.
+
+\paragraph{Correctness and work.} The baseline and the method answer 31 of 50 tasks correctly in all four
+workloads, with no task lost or won; the other arms score 31 or 32. No arm had a timeout. Model requests differ by
+up to 6\% between the two arms, in both directions (seed 291: 158 for the baseline, 149 for the method; seed 293:
+150 and 158), more than the 2.5\% on development because a 50-task run averages over fewer knife-edge tasks.
+Generated tokens are within 4\% for seeds 292 and 293 (5,942 and 6,017 for the baseline, 5,689 and 5,833 for the
+method), but for seed 291 the baseline generated 24\% more (7,010 against 5,644). Most of that excess is the one
+task whose answer ran to the output limit and was cut off (1,086 tokens against 238). By the standard of
+\S\ref{sec:quality}, the seed-291 comparison is therefore not at equal work: at the baseline's 21.6\,ms per
+generated token, about 30 of the 97\,s of server time saved there are the baseline's extra output, and the
+$-30\%$ in makespan overstates the policy's effect. The two orders with matched work give $-11\%$ and $-12\%$ in
+makespan and $-25\%$ in server time. Likewise, FIFO $K{=}2$'s lead on seed 292 comes with 4\% fewer generated
+tokens than the method (5,472; 140 requests against 149).
+
+\paragraph{Light load.} At 8\,s arrivals makespan is set by the arrival schedule (last arrival at 392\,s) and is
+the same for all arms: 397.7\,s for the method, 398.2\,s for the baseline. Server time is still 25\% lower and no
+context is saved at all. This is the audited version of the arrival-rate comparison of \S\ref{sec:mixes}.
+
+\paragraph{Why the gain is smaller: our reading, not a tested result.} The held-out workload carries much less
+long-context work. It has 10 long tasks in 50 (20\%) against 40 in 140 (29\%), and five of the ten finish in two
+steps. The baseline computes 90--102K prompt tokens in a whole run, against 957K--1,271K on development, so there
+is roughly ten times less context to recompute or move, and the recomputation that made up about 60\% of the
+baseline's prompt tokens on development does not arise. The trace is also short: arrivals span 147\,s and the
+baseline needs 192--240\,s of server time, against 417\,s of arrivals and 834--947\,s of server time on
+development, so the queue never gets as deep (3, 0 and 0 requests waited more than 30\,s, against 84--125 on
+development) and makespan is partly bounded by the arrival window. This agrees with \S\ref{sec:mixes}, where the
+gain was 51\% on the long mix and 3\% on the short mix. We did not run a held-out workload at a matched load
+level, so the explanation is supported by these measurements but not tested.
+
+\paragraph{What we conclude.} The development figures describe a heavily overloaded workload dominated by long
+contexts. The supported claim is a range with its condition: large gains when long-context work queues up (about
+40\% in makespan on the development mix, 51\% on the long mix), modest gains on the lighter held-out workload
+(11--12\% at matched work, 30\% in the run where the baseline did more; tuned FIFO $K{=}2$ comparable), and none under light load or with short contexts. Correctness is
+unchanged throughout.
 
 \section{Alternatives the team evaluated first}\label{sec:alternatives}
 Before this policy the team built and measured four admission-style mechanisms on the 20-task development
@@ -537,6 +601,13 @@ cannot.
 
 \section{Limitations}\label{sec:limits}
 \begin{itemize}
+\item The size of the gain depends on the workload. The 36--43\% comes from a development workload that is
+overloaded and dominated by long contexts; on the held-out set the gain is 11--12\% at matched work (30\% in
+the run where the baseline did more) and tuned FIFO $K{=}2$ is comparable in makespan and latency (faster for one
+of three orders). Our explanation, that the held-out workload
+has about ten times less long-context work, is not tested by a held-out run at matched load.
+\item The held-out set has 50 tasks, of which 10 are long, and each trace was run once. Model requests differ by
+up to 6\% between arms there and generated tokens by up to 24\%, so single held-out comparisons are noisy.
 \item One model, one GPU type, one runtime build, temperature 0.
 \item Three arrival orders on 140 tasks with one run each; tuned baselines (including the choice of $K{=}2$ as
 best fixed concurrency) and mixes on one order. We report no
@@ -557,10 +628,13 @@ exploratory harness.
 \section{Conclusion}
 For multi-step agents on one GPU with a fixed KV budget, the memory decision that mattered was not how many
 requests to admit but where each task's context is when its next step arrives. Giving each slot its own KV region
-and ordering requests by residency cut makespan by 36--43\% on a mixed workload and by half on long-context
-tasks, at equal work and correctness and with slightly less memory, where tuning concurrency or admission gained at
-most 19\%. Where contexts are short or load is light the policy neither helps nor hurts.
-\pending{one sentence on whether the held-out runs confirm this}
+and ordering requests by residency removes most context movement in every workload we ran, and most
+recomputation where there is any, at unchanged correctness and with no more memory. How much time that saves depends on how much long-context
+work is queued. On the overloaded development workload makespan fell by 36--43\% (by half on long-context
+tasks), where tuning concurrency or admission gained at most 19\%. On the held-out test set, which carries about
+ten times less long-context work, the direction held but makespan fell by 11--12\% at matched work and server
+time by 25\%, and tuned FIFO with two concurrent requests was comparable in makespan and latency. Where contexts are short or
+load is light the policy neither helps nor hurts.
 
 \begin{thebibliography}{9}\small
 \bibitem{phaseone} CSE 291A project team. \emph{Memory-Aware Agent Edge Serving: Phase 1 Baseline and
@@ -591,10 +665,10 @@ Repository: \url{https://github.com/RZII/CSE291A-FA26}.
 \path{scripts/phase2_metrics.py}.
 \item Task splits: \path{role_c/development.json}, \path{role_c/test.json}. Tests: \texttt{uv run pytest tests -q}.
 \item Each run directory holds the trace, the effective configuration, scheduler and task event logs, the server
-log, memory and GPU samples, agent trajectories and the audit summary. \pending{final location of the raw runs
-once archived on main: \path{results/phase2-slot-aware/}}
+log, memory and GPU samples, agent trajectories and the audit summary. The raw runs are archived as
+\path{results/phase2-slot-aware/raw/*.tar.xz} (one archive per experiment, checksums in \path{SHA256SUMS}).
 \end{itemize}
-Every number in Tables~\ref{tab:main}--\ref{tab:mixes} is recomputed from the raw logs by
+Every number in Tables~\ref{tab:main}--\ref{tab:mixes} and most of Table~\ref{tab:heldout} is recomputed from the raw logs by
 \begin{quote}\small
 \texttt{uv run python -m scripts.phase2\_slot\_results -{}-results} \textit{run directories}
 \end{quote}
