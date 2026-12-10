@@ -1,0 +1,610 @@
+\documentclass[10pt,letterpaper,twocolumn]{article}
+\usepackage[total={7in,9.2in},centering,footskip=0.36in]{geometry}
+\usepackage{mathptmx,graphicx,booktabs,xcolor,tikz,enumitem,microtype}
+\usepackage[hidelinks,bookmarks=false]{hyperref}
+\usetikzlibrary{positioning,arrows.meta}
+\setlength{\columnsep}{0.23in}
+\setlength{\parindent}{1em}
+\setlength{\parskip}{0pt}
+\setlength{\emergencystretch}{1em}
+\pagestyle{plain}
+\raggedbottom
+\setcounter{topnumber}{3}
+\setcounter{dbltopnumber}{3}
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\dbltopfraction}{0.9}
+\renewcommand{\textfraction}{0.08}
+\setlength{\textfloatsep}{9pt plus 2pt}
+\setlength{\dbltextfloatsep}{9pt plus 2pt}
+\setlength{\abovecaptionskip}{4pt}
+\setlist{nosep,leftmargin=1.3em}
+
+% Anything still waiting for the held-out runs is typeset with \pending so it cannot be missed.
+\newcommand{\pending}[1]{\textcolor{red}{\textbf{[PENDING: #1]}}}
+\newcommand{\pd}{\textcolor{red}{--}}
+\newcommand{\arm}[1]{\textsf{\small #1}}
+
+\title{\vspace{-0.3in}Keep the Context Where It Is:\\Slot-Aware Scheduling for Tool-Using Agents on One GPU}
+\author{Hanxiang Zhang, Jinglei Xu, Xinyi Li, Yijun Wang\\[2pt]
+{\normalsize CSE 291A, Fall 2026 \textbar{} Option 1: Memory-Aware Agent Edge Serving \textbar{} Phase 2 report}}
+\date{}
+
+\begin{document}
+\maketitle
+\vspace{-0.35in}
+\fontsize{10pt}{12pt}\selectfont
+
+\begin{abstract}
+\noindent Tool-using agents send many dependent model requests and leave their context idle while a tool runs. We
+serve such agents with llama.cpp on one 24\,GB GPU under a fixed KV-cache budget of about 65K tokens. Measuring the
+FIFO baseline shows that its memory problem is not a full cache: 55\% of the server's time goes to processing
+prompts, more than half of it avoidable recomputation, and to moving idle contexts between GPU and host memory,
+because a shared KV pool cannot keep an idle task's context in place. Our policy makes two changes. The server gives each of three slots its own KV region, within the same
+budget, and the scheduler prefers the request whose task context is already resident in a slot. On 140 development
+tasks arriving every 3\,s, makespan falls by 36--43\% over three arrival orders (throughput $\times$1.57--1.78),
+with the same amount of work, no measurable loss in correctness, no failed tasks, and lower latency for short and
+long tasks alike. The best tuned simple baseline, FIFO with two concurrent requests, reaches $-19\%$; per-slot KV
+with FIFO order, a fixed cache policy, reaches $-17\%$. With short contexts or light load the policy changes
+almost nothing, as the mechanism predicts. \pending{one sentence on the held-out test set}
+\end{abstract}
+
+\section{Question}
+An agent task is a sequence of model requests separated by tool calls. Each request extends the previous one, so the
+runtime can reuse the task's key--value (KV) cache instead of processing the whole prompt again, provided the cache
+is still where the request lands. On a memory-constrained machine the caches of all unfinished tasks do not fit on
+the GPU together. The course question is how admission and scheduling decisions can improve completed agent work
+while memory stays bounded.
+
+Our answer for this runtime is narrower than ``how many requests to admit''. With the KV budget fixed, the
+quantity that decides throughput is \emph{how often a request finds its own context already in GPU memory}. The
+report makes three points:
+\begin{itemize}
+\item \textbf{Bottleneck} (\S\ref{sec:why}). In the FIFO baseline, generating tokens takes 45\% of the
+server's time. The rest is prompt processing, more than half of it recomputation, and movement of contexts
+between GPU and host memory.
+\item \textbf{Policy} (\S\ref{sec:design}). One KV region per slot plus a request order that prefers resident
+contexts: about 150 lines in the scheduler and a different slot layout on the server, with no change to the
+model or the KV budget.
+\item \textbf{Evidence} (\S\ref{sec:results}). A 36--43\% shorter makespan on the mixed workload against FIFO, and a
+clear margin over tuned fixed-concurrency baselines and over the fixed cache policy; little or no benefit where
+contexts are short or load is light; a check that the gain does not come from doing less work, including one case
+where it partly did.
+\end{itemize}
+
+\paragraph{Related work.} InferCept~\cite{infercept} studies the same pattern, requests that pause for a tool, in
+a datacenter engine and chooses between preserving, discarding and swapping a paused context. vLLM~\cite{vllm}
+manages KV memory in pages so that a context need not be contiguous. We work one level above, with the controls an
+unmodified llama.cpp server~\cite{llama} exposes: the slot layout, the target slot of a request, and slot erase.
+
+\section{Motivation: where the memory pressure is}\label{sec:why}
+
+\paragraph{Phase 1.} Phase 1~\cite{phaseone} measured FIFO with fixed concurrency $K$ on the same GPU with
+closed-loop agents. For short tasks (contexts of 0.3--2K tokens) memory was irrelevant: the KV peak was about 4K
+tokens, disabling the host cache or prefix reuse changed nothing measurable, and raising $K$ from 1 to 4 with eight
+agents raised throughput by 68\%. Long-context tasks reversed this. With 16 agents reading documents page by page
+(up to 18.1K tokens per task), $K{=}4$ and a 65,536-token pool, 19 of 60 task executions timed out although the
+pool never reported being full. Each run had seven to nine prompt computations longer than 8K tokens, costing
+278--364\,s per run: a waiting agent's context had been displaced and was computed again from the first token. A
+microbenchmark put a number on the alternative: for a 16,384-token context, computing takes 5.1\,s, saving it to
+host memory 1.2\,s and restoring it 0.35\,s. The conclusion was that \emph{a pool that is not full is not a pool
+without memory pressure}; the cost shows up as time, in recomputation and context movement.
+
+\paragraph{The Phase 2 baseline.} Phase 2 uses open-loop arrivals (\S\ref{sec:setup}). The team first swept FIFO
+with $K\in\{1,2,4\}$ on a 20-task development workload and selected $K{=}1$ by correct tasks per minute over a light and a queued arrival rate. A later analysis of
+those runs showed mean service time per request growing from 1.69\,s at $K{=}1$ to 3.08\,s at $K{=}2$ and 6.48\,s
+at $K{=}4$, which offsets the shorter queue. Our baseline is therefore FIFO, $K{=}1$, with llama.cpp's defaults for agent workloads: one shared KV pool
+(\texttt{-c 65536 -np 8 -kvu}), a host-memory prompt cache (\texttt{--cache-ram 8192}), and prefix reuse on.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/breakdown.pdf}
+\caption{Time the server spends on requests, 140 development tasks, 3\,s arrivals, seed 291. The three arms run the
+same tasks. ``Context moves, slot handling'' is service time that is neither prompt processing nor generation.}
+\label{fig:breakdown}
+\end{figure}
+
+\paragraph{Where the baseline's time goes.} Figure~\ref{fig:breakdown} splits the server's service time on the
+140-task development workload using the per-request timings llama.cpp reports. Of 874.7\,s, the baseline spends
+393.0\,s generating tokens (45\%), 296.6\,s processing prompts (34\%) and 185.0\,s (21\%) on neither.
+
+The last part is mostly context movement. With a shared pool, this llama.cpp build copies an idle slot's context to
+the host cache when another request starts: the server log has 477 context saves for 512
+requests, and 318 restores. A separate measurement on this GPU gives 73\,ms per 1,000 tokens to move a context out
+and 22\,ms per 1,000 tokens to move it back, about 1.7\,s per round trip for an 18K-token context (the Phase~1
+microbenchmark gives the same rates). This cost does not depend on how many tasks are active: capping the baseline
+at 3 or 6 active tasks leaves it at 188\,s, with 469 and 475 saves.
+
+Prompt processing is inflated as well. The baseline computes 977K prompt tokens and reuses 1,106K. With at
+most 3 or 6 active tasks the same work needs 388K--390K computed tokens, so about 60\% of the baseline's prompt
+computation is \emph{re}computation of contexts that were no longer cached when their task returned. The other
+two arrival orders show the same shape: 283--371\,s of prompt processing and 167--191\,s of movement.
+
+\paragraph{Retention in a shared pool does not fix it.} The obvious fix is to tell the server to stop moving idle
+contexts out (\texttt{--no-cache-idle-slots}). A teammate tested exactly this on the 20-task workload with the
+shared pool. It was 2.5 times \emph{slower} (498\,s against 202\,s per run): the pool filled to about 65,486 of
+65,536 tokens, forcing 11--12 slot purges per run and six to seven uncached prompt computations of at least 8K
+tokens each. In a shared pool every retained context takes space from the request that is running. Retention only
+pays if a retained context has a region of its own, and if the scheduler then sends work to where the contexts
+are. Those are the two parts of the policy.
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[font=\footnotesize, >={Stealth[length=1.6mm]},
+  box/.style={draw, rounded corners=1.5pt, minimum height=5.5mm, inner sep=2pt},
+  ctx/.style={draw=none, fill=#1, minimum height=4mm, inner sep=1.5pt, text=white, font=\scriptsize},
+  lab/.style={font=\scriptsize, align=left}]
+% ---------- (a) baseline
+\node[font=\footnotesize\bfseries, anchor=west] at (0,2.15) {(a) Baseline: shared KV pool, FIFO order};
+\node[box, minimum width=6.6cm, minimum height=9mm, anchor=west] (pool) at (0,1.05) {};
+\node[lab, anchor=north west] at (0.05,1.47) {GPU KV pool, 65{,}536 tokens, 8 slots};
+\node[ctx=gray!85, minimum width=1.9cm, anchor=west] at (0.15,0.86) {task A};
+\node[ctx=gray!60, minimum width=0.7cm, anchor=west] at (2.15,0.86) {D};
+\node[ctx=gray!85, minimum width=1.5cm, anchor=west] at (2.95,0.86) {task B};
+\node[ctx=gray!60, minimum width=0.9cm, anchor=west] at (4.55,0.86) {C};
+\node[box, minimum width=6.6cm, anchor=west, fill=gray!10] (host) at (0,-0.35) {host-memory prompt cache (8\,GiB): idle contexts};
+\draw[<->, thick] (2.2,0.6) -- node[right, lab] {save 73\,ms / restore 22\,ms per 1K tokens,\\or recompute if not cached} (2.2,-0.07);
+\node[lab, anchor=west] at (0,-1.0) {Next request = oldest in queue; it may use any slot.};
+% ---------- (b) method
+\begin{scope}[xshift=8.0cm]
+\node[font=\footnotesize\bfseries, anchor=west] at (0,2.15) {(b) Method: one KV region per slot, slot-aware order};
+\foreach \i/\t/\w/\c in {0/task A (17K)/1.75cm/blue!70, 1/task B (6K)/0.9cm/blue!70, 2/free/0cm/white} {
+  \node[box, minimum width=2.85cm, minimum height=9mm, anchor=west] (s\i) at (\i*3.0,1.05) {};
+  \node[lab, anchor=north west] at (\i*3.0+0.05,1.47) {slot \i: 21{,}760 tokens};
+}
+\node[ctx=blue!75!black, minimum width=1.9cm, anchor=west] at (0.15,0.86) {task A, 17K};
+\node[ctx=blue!75!black, minimum width=1.1cm, anchor=west] at (3.15,0.86) {task B, 6K};
+\node[lab, anchor=west, text=gray] at (6.15,0.86) {free};
+\node[box, minimum width=8.85cm, anchor=west, fill=gray!10] (host2) at (0,-0.35) {host memory: contexts of tasks that lost their slot (C, D, \dots)};
+\draw[<->, thick] (7.4,0.6) -- (7.4,-0.07);
+\node[lab, anchor=west] at (0,-1.0) {Next request: (1) waited $>$30\,s; else (2) its task is resident in a slot; else (3) cheapest to bring in.};
+\end{scope}
+\end{tikzpicture}
+\caption{The two memory layouts. Both use the same KV budget (65,536 vs.\ 65,280 tokens). In (a) the server
+copies idle contexts to host memory as other requests start, and restores or recomputes them when their task returns. In (b) a
+context stays in its slot between steps, and the scheduler picks requests so that it rarely has to move.}
+\label{fig:mechanism}
+\end{figure*}
+
+\section{Design}\label{sec:design}
+The policy has a server part and a scheduler part (Figure~\ref{fig:mechanism}). Neither changes the model, its
+precision, the decoding settings or the agent.
+
+\paragraph{(a) Server: one KV region per slot.} The baseline server runs with \texttt{-c 65536 -np 8 -kvu}; ours
+runs with
+\begin{quote}\small\raggedright
+\texttt{-c 65280 -np 3 -no-kvu -{}-no-cache-idle-slots -{}-slot-save-path DIR}
+\end{quote}
+Without \texttt{-kvu} the context size is divided evenly: three slots of 21,760 tokens, 65,280 in total, a 9,180\,MiB KV buffer against
+9,216\,MiB for the baseline. Three is the largest slot count that still holds the largest task: contexts reach
+about 18.1K tokens, and four slots would give 16,384 each. \texttt{--no-cache-idle-slots} keeps a context in its
+slot after a request, so the next step of the same task pays only for its new tokens. The host prompt cache stays
+enabled and holds the context of a task that loses its slot.
+
+\paragraph{(b) Scheduler: slot-aware request order.} The scheduler is an HTTP proxy between agents and server
+that forwards at most $K$ requests at a time; we use $K{=}1$. It keeps a table with one entry per slot: the task
+whose context the slot holds, that context's token count, whether a request is running there, whether the task has
+finished, and the time of last use. Each time the server can take a request, the scheduler picks among the waiting
+requests whose task is not in a busy slot:
+\begin{enumerate}
+\item a request that has waited more than 30\,s, oldest first (no starvation); otherwise
+\item a request whose task is resident in a slot, oldest first (it costs nothing extra); otherwise
+\item the request that is cheapest to bring in: a task with no swapped-out context on record (typically a new
+task) before one that was swapped out, smaller swapped-out context first, ties by age.
+\end{enumerate}
+A resident task runs in its slot. A task without a slot takes a free slot if there is one, otherwise the idle slot
+holding the fewest tokens, whose task is recorded as swapped out with its token count. The chosen slot is sent with
+the request as \texttt{id\_slot}. A slot is \emph{free} when it is empty, when its task's last reply was a final
+answer (finish reason other than a tool call) or an error, or when it has not been used for 20\,s. After each response the
+scheduler updates the slot's token count from the timings llama.cpp returns (cached + processed + generated
+tokens). When a task finishes, the scheduler asks the server to erase that slot
+(\texttt{POST /slots/\textit{i}?action=erase}).
+
+\paragraph{What the policy knows.} Only what a scheduler sees online: task identifiers, arrival order, and token
+counts in server responses. It does not use task type, expected length or future steps. The three constants (three
+slots, 30\,s maximum wait, 20\,s idle timeout) were set once from the mechanism and not tuned
+(\S\ref{sec:limits}).
+
+\paragraph{Why it should work, and when not.} Rule 2 turns the agent's tool wait into an advantage: while one task
+waits 3\,s for its tool, the other resident tasks run, and nobody's context moves. Rule 3 fills the remaining
+idle time with the cheapest admissions. The policy should help in proportion to context size and to how often
+tasks interleave, and should do nothing for short contexts or when requests rarely overlap. \S\ref{sec:mixes}
+tests both predictions.
+
+\section{Experimental setup}\label{sec:setup}
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Machine & AWS g6.2xlarge, NVIDIA L4 (23,034\,MiB) \\
+Runtime & llama.cpp build 11669, commit \texttt{620d2225c} \\
+Model & Qwen3-4B-Instruct-2507, Q8\_0, all layers on GPU \\
+Decoding & temperature 0, $\le$1,024 output tokens per request \\
+Agent & at most 16 steps; deadline 600\,s from scheduled arrival \\
+Tools & 3\,s added to every tool call \\
+Arrivals & open loop, one task per fixed interval \\
+Admission & at most 16 active tasks; queue of 64 \\
+KV budget & 65,536 tokens shared / $3\times21{,}760$ per slot \\
+\bottomrule
+\end{tabular}
+\caption{Settings held fixed in all comparisons.}
+\label{tab:setup}
+\end{table}
+
+\paragraph{Workloads.} Table~\ref{tab:setup} lists what is fixed; the model is
+Qwen3-4B-Instruct-2507~\cite{qwen}. There are three task types~\cite{gsm8k,hotpotqa,longbench}: \textsf{gsm8k} (arithmetic, Python
+tool) and \textsf{hotpotqa} (multi-hop QA, search tool) are \emph{short} tasks: two steps at the median and contexts of 0.4K--1.1K tokens (at most 3.0K).
+\textsf{longqa} is the \emph{long} task: a question about a 10K-word document that the agent reads page by page,
+adding about 1.4K tokens per page. It may stop early: in the development runs the median long task takes 5 steps
+and ends at about 6K tokens, while a quarter take 14 steps or more and reach up to 18.1K tokens. The development split
+has 140 tasks (50/50/40) and the held-out test split 50 tasks (20/20/10), with no shared task or source document;
+both were frozen before these experiments. Arrival orders are generated from a seed, and every arm replays the
+same trace (task order and arrival times).
+
+\paragraph{Arms.} \arm{fifo-k1} is the baseline of \S\ref{sec:why}. \arm{fifo-k$N$} raises its concurrency to $N$;
+\arm{fifo-k1-a$N$} caps active tasks at $N$ instead of 16. \arm{fifo-k1-split3} applies only server change~(a)
+and keeps FIFO order: this is the \emph{simple fixed cache policy}, in which every context is kept in a slot
+until FIFO order displaces it. \arm{slot-aware-k1-split3} is the method, (a)+(b). Variants of the method change
+$K$ or the active-task cap.
+
+\paragraph{Metrics.} \emph{Done}: tasks that produced an answer, out of tasks offered. \emph{Fail}: timeouts,
+failures and rejections; none is dropped from any denominator. \emph{Correct}: graded by the task's own checker.
+\emph{Steps}: model requests made, our measure of work. \emph{Makespan}: first arrival to last task finished;
+throughput is completed tasks per minute of makespan. \emph{Latency}: scheduled arrival to finish, over all tasks,
+with a timed-out task counted at its deadline. Memory is sampled every 0.5\,s (GPU memory, server resident set,
+tokens held in slots).
+
+\paragraph{Protocol.} Each run starts a fresh server, so no cache survives between runs, and server start-up is
+outside the measured interval. Every run is audited (one terminal state per offered task, complete request log,
+backend drained); all runs reported here pass. Decoding is deterministic, so we do not average repeats of one
+trace: on a 20-task pilot, three repeats of each arm gave identical answers and step counts and makespans within
+1.2\% of each other. Variability is measured across three arrival orders instead (seeds 291--293). No development run was
+discarded or retried: every planned job completed on its first attempt.
+
+The method was developed on development tasks only: the 20-task workload, and exploratory runs of the 140-task
+workload on an earlier, unaudited harness (which also tried, and did not adopt, an option that recomputes small
+contexts instead of reusing them). The audited runs reported here were then made once, with the configuration
+already fixed. Held-out tasks were not run until the configuration and the held-out design were fixed
+(\S\ref{sec:heldout}).
+
+\begin{table*}[t]
+\centering\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}llccccrcccc@{}}
+\toprule
+Seed & Arm & Done & Fail & Correct & Steps & Makespan (s) & Tasks/min & Short p50 / p95 & Long p50 / p95 & Lost / won \\
+\midrule
+291 & FIFO $K{=}1$ & 140/140 & 0 & 98 & 512 & 910.1 & 9.23 & 56 / 221 & 199 / 488 & -- \\
+    & Slot-aware & 140/140 & 0 & 98 & 500 & \textbf{546.9} ($-40\%$) & 15.36 & 35 / 59 & 54 / 156 & 2 / 2 \\
+292 & FIFO $K{=}1$ & 138/140 & 2 & 98 & 513 & 967.1 & 8.56 & 65 / 321 & 256 / 587 & -- \\
+    & Slot-aware & 140/140 & 0 & 100 & 511 & \textbf{552.0} ($-43\%$) & 15.22 & 38 / 72 & 75 / 175 & 1 / 3 \\
+293 & FIFO $K{=}1$ & 140/140 & 0 & 97 & 489 & 842.5 & 9.97 & 219 / 368 & 348 / 539 & -- \\
+    & Slot-aware & 140/140 & 0 & 99 & 500 & \textbf{535.4} ($-36\%$) & 15.69 & 78 / 106 & 114 / 203 & 0 / 2 \\
+\bottomrule
+\end{tabular}
+\caption{Main comparison: 140 development tasks, one arrival every 3\,s, three arrival orders. Latencies in
+seconds. Lost / won: tasks answered correctly only by the baseline / only by the method on the same trace.}
+\label{tab:main}
+\end{table*}
+
+\section{Results}\label{sec:results}
+
+\subsection{Main comparison}
+Table~\ref{tab:main} compares the method with the FIFO baseline on the 140-task mixed workload with one arrival
+every 3\,s, a rate at which a queue builds. Makespan falls by 40\%, 43\% and 36\% for the three arrival orders
+(mean 40\%), which is 1.66, 1.78 and 1.57 times the baseline's completed tasks per minute. The method completes
+all 140 tasks in every run; the baseline misses the 600\,s deadline on two tasks with seed 292. Median latency
+over all tasks falls from 66--263\,s to 39--85\,s and the 95th percentile from 398--470\,s to 126--185\,s.
+
+Figure~\ref{fig:breakdown} shows why. Generation time changes least (393.0\,s to 358.3\,s, for
+2\% fewer generated tokens). Prompt processing falls from 296.6\,s to 129.0\,s, because computed prompt tokens fall from
+977K to 450K, and context movement falls from 185.0\,s to 25.3\,s (477 saves and 318 restores become 134 and
+111). The method's totals are stable across arrival orders: 129--135\,s of prompt processing
+and 20--25\,s of movement. In the seed-291 run, 197 of 500 requests found their task resident, and 163 displaced a
+live task: with 16 active tasks and three slots the policy reduces movement but does not remove it.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/latency_cdf.pdf}
+\caption{Latency of every offered task in the three runs of Table~\ref{tab:main}, pooled. A curve that stops below
+1.0 means tasks that never answered (two baseline timeouts).}
+\label{fig:cdf}
+\end{figure}
+
+\paragraph{Long tasks are not sacrificed.} A policy that prefers cheap requests could starve long tasks. It does
+not here: long-task p50 falls from 199--348\,s to 54--114\,s and p95 from 488--587\,s to 156--203\,s, and
+Figure~\ref{fig:cdf} shows the whole distribution moving, not only its head. Long tasks gain the most because
+their contexts are the expensive ones to move or recompute.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/arms.pdf}
+\caption{Makespan of all arms on the 140-task workload (seed 291), relative to FIFO $K{=}1$.}
+\label{fig:arms}
+\end{figure}
+
+\begin{table*}[t]
+\centering\small
+\setlength{\tabcolsep}{3.5pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llccrrccr@{}}
+\toprule
+Arm & What it is & Corr. & Steps & Makespan (s) & vs.\ FIFO & Short p50/p95 & Long p50/p95 & KV peak \\
+\midrule
+\arm{fifo-k1} & baseline & 98 & 512 & 910.1 & -- & 56 / 221 & 199 / 488 & 18,126 \\
+\arm{fifo-k2} & $K{=}2$ & 100 & 499 & 732.7 & $-19\%$ & 26 / 111 & 102 / 313 & 33,123 \\
+\arm{fifo-k4} & $K{=}4$ & 99 & 511 & 1013.6 & $+11\%$ & 26 / 91 & 91 / 595 & 63,297 \\
+\arm{fifo-k1-a6} & $\le$6 active tasks & 101 & 510 & 763.9 & $-16\%$ & 108 / 176 & 154 / 304 & 18,118 \\
+\arm{fifo-k1-a3} & $\le$3 active tasks & 99 & 510 & 834.7 & $-8\%$ & 145 / 266 & 182 / 350 & 18,130 \\
+\midrule
+\arm{fifo-k1-split3} & per-slot KV, FIFO (fixed cache policy) & 101 & 509 & 752.3 & $-17\%$ & 46 / 148 & 146 / 341 & 51,609 \\
+\midrule
+\arm{slot-aware-k1-split3} & \textbf{the method} & 98 & 500 & \textbf{546.9} & $\mathbf{-40\%}$ & 35 / 59 & 54 / 156 & 47,022 \\
+\arm{slot-aware-k1-split3-a6} & method, $\le$6 active tasks & 99 & 512 & 572.4 & $-37\%$ & 42 / 73 & 68 / 151 & 45,025 \\
+\arm{slot-aware-k1-split3-a3} & method, $\le$3 active tasks & 99 & 501 & 679.6 & $-25\%$ & 95 / 161 & 116 / 215 & 34,024 \\
+\arm{slot-aware-k2-split3} & method, $K{=}2$ & 99 & 512 & 682.9 & $-25\%$ & 11 / 108 & 99 / 286 & 51,319 \\
+\arm{slot-aware-k3-split3} & method, $K{=}3$ & 97 & 512 & 645.2 & $-29\%$ & 15 / 34 & 61 / 243 & 54,094 \\
+\bottomrule
+\end{tabular}}
+\caption{Tuned simple baselines, the fixed cache policy, and variants of the method: 140 development tasks, 3\,s
+arrivals, seed 291. Every arm completed 140/140 tasks. Latencies in seconds. KV peak: most tokens held in server
+slots at any sample (a shared-pool server keeps idle contexts in host memory, hence the low values in the first
+rows).}
+\label{tab:arms}
+\end{table*}
+
+\subsection{Tuned simple baselines and the fixed cache policy}\label{sec:baselines}
+A scheduling policy should be compared with the baseline after that baseline has been given its best settings.
+Table~\ref{tab:arms} and Figure~\ref{fig:arms} do this on seed 291.
+
+\paragraph{Fixed concurrency.} FIFO with $K{=}2$ is the best fixed-concurrency baseline on this workload
+($-19\%$). $K{=}4$ is 11\% \emph{slower} than $K{=}1$ and has the worst long-task tail (p95 595\,s): four long
+requests nearly fill the shared pool (63,297 of 65,536 tokens). This is the ``admitting too much'' side of the
+course question, and it shows that more concurrency is not a substitute for the policy.
+
+\paragraph{Fewer active tasks.} Capping active tasks is the simplest memory-aware admission rule. With a cap of 3
+or 6 the baseline no longer recomputes (prompt processing 134--136\,s instead of 296.6\,s), but it still moves
+contexts on every request (188\,s), and the GPU idles while admitted tasks wait for their tools: a cap of 3 gains
+8\%, a cap of 6 gains 16\%, and short tasks queue at the door (short p50 108--145\,s). This is the ``admitting
+too little'' side. The same holds within the method: 16 active tasks beat a cap of 6 and of 3, although a cap of 3
+removes context movement almost entirely (5.6\,s).
+
+\paragraph{Fixed cache policy.} Per-slot KV with FIFO order gains 17\%. Figure~\ref{fig:breakdown} locates
+what it does and does not fix: keeping contexts in slots removes much of the recomputation (prompt processing
+296.6\,s to 165.6\,s), but FIFO order keeps displacing live tasks, so context movement stays at 180.0\,s (406
+saves, 282 restores). The request order is what removes the movement. Both parts are needed: of the 363\,s the method saves on this trace, per-slot KV alone accounts for 158\,s and
+the request order for the remaining 205\,s.
+
+\paragraph{Variants of the method.} With $K{=}2$ or $K{=}3$ the method gives the lowest short-task latency (p50
+11--15\,s) but a longer makespan and long-task tail than with $K{=}1$. No variant beat the configuration we had
+fixed beforehand, so nothing was changed after this sweep.
+
+\subsection{Workload mixes and arrival rates}\label{sec:mixes}
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{@{}lccccrc@{}}
+\toprule
+Arm & Done & Corr. & Steps & \multicolumn{2}{c}{Makespan (s)} & p50 / p95 \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{40 long tasks, one every 3\,s}} \\
+FIFO $K{=}1$ & 34/40 & 20 & 281 & 717.0 & & 313 / 600 \\
+Fixed cache & 40/40 & 21 & 282 & 625.0 & $-13\%$ & 282 / 514 \\
+Slot-aware & 40/40 & 21 & 296 & 349.5 & $-51\%$ & 95 / 254 \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{100 short tasks, one every 1\,s}} \\
+FIFO $K{=}1$ & 100/100 & 75 & 218 & 225.8 & & 76 / 126 \\
+Fixed cache & 100/100 & 78 & 213 & 220.1 & $-3\%$ & 79 / 122 \\
+Slot-aware & 100/100 & 78 & 216 & 218.7 & $-3\%$ & 81 / 125 \\
+\bottomrule
+\end{tabular}
+\caption{Two other workload mixes from the development split (seed 291). Latency over all tasks, in seconds; the
+six baseline failures in the long mix are timeouts.}
+\label{tab:mixes}
+\end{table}
+
+\paragraph{Mixes.} Table~\ref{tab:mixes} moves to the two extremes of the mix. With only long tasks the benefit is
+largest: makespan $-51\%$, and the baseline loses 6 of 40 tasks to the deadline while the method completes all 40
+(so $-51\%$ understates the difference, since the baseline's makespan covers fewer finished tasks). With only short
+tasks the benefit is about zero ($-3\%$, with slightly \emph{higher} median latency). Contexts are a few hundred
+tokens, so there is nothing worth keeping in place; Phase~1 had found the same for retention on short tasks. This
+is the first case where the policy provides little benefit.
+
+\paragraph{Arrival rates.} At one arrival every 45\,s (20 development tasks, three repeats) the system is never
+backlogged and makespan is set by the arrival schedule: 865.7\,s for the baseline and 862.6\,s for the method.
+Short-task p95 is 10.3\,s against 7.9\,s and long-task p95 64.2\,s against 59.0\,s, but these runs are subject to
+the caveat of \S\ref{sec:quality} (the method's runs have 102 steps and 15 correct answers, the baseline's 115
+and 16), so we read them as ``no meaningful change''. This is
+the second low-benefit case. At an intermediate rate of one arrival every 8\,s on the 140 tasks, an earlier
+exploratory harness (not the audited runner, and with a 66,048-token budget) measured a makespan of 1178.7\,s
+against 1136.7\,s ($-3.6\%$) and short-task p95 of 16.7\,s against 13.7\,s; we cite it only as supporting
+evidence. The benefit therefore grows with load: about zero when requests rarely overlap, 36--43\% once a queue
+forms. \S\ref{sec:heldout} repeats the rate comparison on held-out tasks with the audited runner.
+
+\subsection{Memory, overhead and fairness}
+\paragraph{Memory stays bounded.} The KV buffer is allocated at start-up and never grows: 9,180\,MiB for the
+method against 9,216\,MiB for the baseline. Peak GPU memory is 13,600\,MiB against 13,676\,MiB (13,592--13,678\,MiB over all runs of Tables~\ref{tab:arms} and \ref{tab:mixes}). Tokens held in
+slots peak at 32K--47K of the 65,280 budget over the three seeds; no request overflowed a slot. Host memory use
+does not rise either: on the mixed workload the server's peak resident set is 6.7--7.2\,GiB for the method
+against 9.0--9.1\,GiB for the baseline, which fills its 8\,GiB prompt cache; on the long-only mix both reach
+about 9.0\,GiB.
+
+\paragraph{Policy overhead.} One scheduling decision takes 0.03\,ms on average and at most 0.07\,ms in the logged
+runs, against request service times of about one second. The slot-erase call after each task is not timed
+separately (its log field was not written); its cost is included in every makespan reported here.
+
+\paragraph{Fairness.} Long tasks improve at the median and the tail in every development workload
+(Tables~\ref{tab:main}, \ref{tab:mixes}; Figure~\ref{fig:cdf}). Short tasks improve on the mixed workload and are
+unchanged on the short-only mix. The 30\,s rule bounds how long a request can be passed over, and it is active: 84 of 500, 87 of 511 and 125 of
+500 requests waited more than 30\,s in the three runs of Table~\ref{tab:main} (longest wait 33.5--38.1\,s). The
+measured policy is therefore residency preference \emph{with} aging; we did not measure it without the rule.
+
+\subsection{Are the gains from doing less work?}\label{sec:quality}
+A scheduler can look faster by finishing fewer tasks, producing shorter outputs or answering worse. We checked each.
+
+\paragraph{Tasks and work.} The method answers 140 of 140 tasks in all three runs. Model requests per run are
+within 2.5\% of the baseline's (500/511/500 against 512/513/489), and generated tokens within about 2\%
+(17.4--17.7K against 17.3--17.8K per run).
+
+\paragraph{Correctness.} 98/100/99 correct against 98/98/97. Paired by task over the three seeds (420 pairs), 3
+tasks are correct only under the baseline and 7 only under the method. We claim no measurable loss, not identical
+answers.
+
+\paragraph{Why answers differ at all.} About 10 development tasks sit on a knife edge: the model's choice between
+``call the tool again'' and ``answer now'' flips with small numerical differences. The requests are identical in
+content; changing the KV layout or the arrival order changes which of these tasks flip. We did not investigate why
+the layout alters logits with a single request in flight (\S\ref{sec:limits}).
+
+\paragraph{The case we caught.} On the 20-task workload at 3\,s arrivals the method looked even better: 203.8\,s
+to 130.8\,s, $-36\%$. One \textsf{longqa} task explains part of it: under both per-slot arms it answered after
+reading 1 of 14 pages (2 steps instead of 15, and a wrong answer), while under the baseline it read all 14. Total
+steps fell from 116 to 101 and correct answers from 15 to 12. Per step, the time fell by 26\%, not 36\%. The same
+task read all 14 pages under the per-slot layout in a 140-task run, so this is a flip of the kind above, not
+something the scheduler does. That one task accounts for 13 of the 15 missing steps, 11\% of the work in a 20-task run. This is why the headline
+numbers come from 140-task workloads and three arrival orders, where steps match within 2.5\%, and why every table
+reports steps.
+
+\subsection{Held-out test set}\label{sec:heldout}
+The design was written down before the audited development runs of this section were analysed, and no held-out
+task had been run before. Tasks: all 50 held-out tasks, which
+were not used for any decision above. Arms: \arm{fifo-k1}, \arm{fifo-k1-split3} and \arm{slot-aware-k1-split3}
+always. A tuned baseline is added only if it beat \arm{fifo-k1} by at least 5\% in makespan on development with
+all tasks completed: \arm{fifo-k2} qualified ($-19\%$). A variant of the method is added only if it beat
+\arm{slot-aware-k1-split3} by 5\%: none did. Workloads: 3\,s arrivals with seeds 291, 292 and 293, and 8\,s arrivals
+with seed 291; 16 runs, each run once, with nothing tuned afterwards. Scheduler and agent code are unchanged from
+the commit used for the development runs.
+
+\begin{table*}[t]
+\centering\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}llccccrcccc@{}}
+\toprule
+Workload & Arm & Done & Fail & Correct & Steps & Makespan (s) & Tasks/min & Short p50 / p95 & Long p50 / p95 & Lost / won \\
+\midrule
+3\,s, seed 291 & FIFO $K{=}1$ & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & -- \\
+ & FIFO $K{=}2$ & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
+ & Fixed cache & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
+ & Slot-aware & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
+3\,s, seed 292 & FIFO $K{=}1$ & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & -- \\
+ & FIFO $K{=}2$ & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
+ & Fixed cache & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
+ & Slot-aware & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
+3\,s, seed 293 & FIFO $K{=}1$ & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & -- \\
+ & FIFO $K{=}2$ & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
+ & Fixed cache & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
+ & Slot-aware & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
+8\,s, seed 291 & FIFO $K{=}1$ & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & -- \\
+ & FIFO $K{=}2$ & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
+ & Fixed cache & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
+ & Slot-aware & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd & \pd \\
+\bottomrule
+\end{tabular}
+\caption{\pending{held-out results, 50 test tasks, 4 arms $\times$ 4 workloads; runs in progress.} Same columns as
+Table~\ref{tab:main}.}
+\label{tab:heldout}
+\end{table*}
+
+\pending{Interpretation, to be written from Table~\ref{tab:heldout} only: (i) does the makespan reduction against
+\arm{fifo-k1} and against \arm{fifo-k2} hold on unseen tasks at 3\,s arrivals, for all three orders; (ii) the
+8\,s result as the audited arrival-rate comparison; (iii) done, fail, correct and steps per arm, with the
+lost/won counts; (iv) any run that failed its audit.}
+
+\section{Alternatives the team evaluated first}\label{sec:alternatives}
+Before this policy the team built and measured four admission-style mechanisms on the 20-task development
+workload (132 GPU development runs including the FIFO baselines; metrics and run indexes are in the repository). None beat FIFO $K{=}1$, and the reasons led to the
+present design.
+\begin{itemize}
+\item \textbf{Request-level KV reservation} (admit a request only if its estimated tokens fit the budget):
+4.354 against 4.393 correct tasks per minute under queueing; no gain, and the token estimate added about 18\,ms
+per request.
+\item \textbf{Task working-set gate} (admit a task only if the projected contexts of all unfinished tasks fit):
+short tasks waited at the door behind long ones; short-task p95 rose from about 26\,s to 75--86\,s. Letting
+short tasks bypass a blocked long task recovered only part of it (86.4\,s to 80.0\,s).
+\item \textbf{Adaptive $K$ with elastic reservations} (release a task's reservation while it waits for a tool):
+short-task p95 returned to 25.6\,s, but more long requests ran concurrently, their service time per request rose to 4.8\,s, and correct
+throughput fell to 3.545 per minute.
+\item \textbf{Restore credit} (cap the released amount): 4.062 against 4.457 for FIFO in the same batch, with a
+short-task p95 of 89.3\,s.
+\end{itemize}
+All four decide \emph{how many} tasks or requests may hold tokens, against a logical budget. On this workload
+the scarce resource was not token count: the baseline's slots held about 18K tokens while the server spent a
+fifth of its time moving contexts (\S\ref{sec:why}). The same teammate analysis that tested shared-pool retention
+attributed most of the otherwise unexplained service time at $K{=}1$ to cache updates and idle-slot saves. A mechanism that controls
+\emph{where} a context is when its next request arrives addresses that cost directly; a counter of admitted tokens
+cannot.
+
+\section{Limitations}\label{sec:limits}
+\begin{itemize}
+\item One model, one GPU type, one runtime build, temperature 0.
+\item Three arrival orders on 140 tasks with one run each; tuned baselines (including the choice of $K{=}2$ as
+best fixed concurrency) and mixes on one order. We report no
+confidence intervals beyond the spread across orders.
+\item Correctness differences of one to three tasks are inside the flip noise of \S\ref{sec:quality}. Why the KV
+layout changes the model's outputs with one request in flight is not explained.
+\item Three slots follow from the largest context (18K tokens) and the 65K budget. A task that outgrows its
+21,760-token slot would overflow; we do not handle that case, and a workload with much larger contexts would
+leave fewer slots and less to schedule.
+\item Sixteen active tasks still compete for three slots (163 displacements in 500 requests), so context movement
+is reduced, not removed.
+\item The idle timeout (20\,s), maximum wait (30\,s) and slot count were set once from the mechanism and never
+swept. The 30\,s rule decides about a fifth of all requests and was not ablated.
+\item The slot-erase cost is not logged separately. The 8\,s-arrival numbers on 140 tasks come from an
+exploratory harness.
+\end{itemize}
+
+\section{Conclusion}
+For multi-step agents on one GPU with a fixed KV budget, the memory decision that mattered was not how many
+requests to admit but where each task's context is when its next step arrives. Giving each slot its own KV region
+and ordering requests by residency cut makespan by 36--43\% on a mixed workload and by half on long-context
+tasks, at equal work and correctness and with slightly less memory, where tuning concurrency or admission gained at
+most 19\%. Where contexts are short or load is light the policy neither helps nor hurts.
+\pending{one sentence on whether the held-out runs confirm this}
+
+\begin{thebibliography}{9}\small
+\bibitem{phaseone} CSE 291A project team. \emph{Memory-Aware Agent Edge Serving: Phase 1 Baseline and
+Measurement}. 2026. \texttt{phase1/report.md} in the project repository.
+\bibitem{llama} G. Gerganov and contributors. \emph{llama.cpp}, revision \texttt{620d2225c}.
+\url{https://github.com/ggml-org/llama.cpp}.
+\bibitem{infercept} R. Abhyankar, Z. He, V. Srivatsa, H. Zhang, and Y. Zhang. \emph{InferCept: Efficient
+Intercept Support for Augmented Large Language Model Inference}. ICML, 2024.
+\bibitem{vllm} W. Kwon et al. \emph{Efficient Memory Management for Large Language Model Serving with
+PagedAttention}. SOSP, 2023.
+\bibitem{qwen} Qwen team. \emph{Qwen3-4B-Instruct-2507}. \url{https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507}.
+\bibitem{gsm8k} K. Cobbe et al. \emph{Training Verifiers to Solve Math Word Problems}. arXiv:2110.14168, 2021.
+\bibitem{hotpotqa} Z. Yang et al. \emph{HotpotQA: A Dataset for Diverse, Explainable Multi-hop Question
+Answering}. EMNLP, 2018.
+\bibitem{longbench} Y. Bai et al. \emph{LongBench: A Bilingual, Multitask Benchmark for Long Context
+Understanding}. ACL, 2024.
+\end{thebibliography}
+
+\appendix
+\section{Artifacts and reproduction}\label{sec:repro}
+\raggedright
+Repository: \url{https://github.com/RZII/CSE291A-FA26}.
+\begin{itemize}
+\item Policy: \path{slot_policy.py}. Scheduler: \path{scheduler.py} with \texttt{-{}-policy slot-aware -{}-slots 3
+-{}-erase-finished}.
+\item Experiment specification: \path{scripts/phase2_slot_pilot.py}. Planner, runner and per-run audit:
+\path{scripts/phase2_plan.py}, \path{scripts/phase2_experiment.py}, \path{scripts/run_experiment.py},
+\path{scripts/phase2_metrics.py}.
+\item Task splits: \path{role_c/development.json}, \path{role_c/test.json}. Tests: \texttt{uv run pytest tests -q}.
+\item Each run directory holds the trace, the effective configuration, scheduler and task event logs, the server
+log, memory and GPU samples, agent trajectories and the audit summary. \pending{final location of the raw runs
+once archived on main: \path{results/phase2-slot-aware/}}
+\end{itemize}
+Every number in Tables~\ref{tab:main}--\ref{tab:mixes} is recomputed from the raw logs by
+\begin{quote}\small
+\texttt{uv run python -m scripts.phase2\_slot\_results -{}-results} \textit{run directories}
+\end{quote}
+and the figures and the time, token and memory numbers in the text by
+\begin{quote}\small
+\texttt{uv run -{}-group analysis python report/make\_figures.py}
+\end{quote}
+which writes one row per run to \path{report/data/runs.json}. Phase~1 numbers are from \path{phase1/report.md}.
+The numbers in \S\ref{sec:alternatives} and the shared-pool retention test are from
+\path{results/phase2-d-development-20261207/}, \path{results/phase2-role-d-optimization/},
+\path{results/phase2-role-d-restore-credit/} and \path{results/phase2-profile-optimization/}.
+
+\end{document}
