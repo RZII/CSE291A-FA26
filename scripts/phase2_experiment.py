@@ -138,7 +138,7 @@ def run_attempt(attempt: Path, design: dict, job: dict, sha: str, environment: d
         write_json(attempt / "effective.json", effective)
         runner, scheduler = policy_args(job, components)
         runner += ["--trace", str(trace_path), "--out-dir", str(attempt),
-                   "--max-active-tasks", str(resource["agents"]),
+                   "--max-active-tasks", str(job["parameters"].get("agents", resource["agents"])),
                    "--task-queue-capacity", str(resource["task_queue_capacity"]),
                    "--tokenizer-url", f"http://127.0.0.1:{legacy.LLAMA_PORT}"]
         fixture = design["mode"] == "fixture"

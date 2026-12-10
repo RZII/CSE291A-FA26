@@ -1,8 +1,18 @@
-"""Table for the slot pilot: official per-run metrics, the team's gate, and the ranking metric.
+"""Result tables for a slot pilot: one table per workload, one row per arm.
 
-Every number comes from D's `analyze_run`; the gate is C's `check_candidates`. Usage:
+Every number is recomputed from the raw run logs with D's `analyze_run`. Usage:
 
-    python -m scripts.phase2_slot_results --results <dir with plan.json, matrix-state.json, runs/>
+    python -m scripts.phase2_slot_results --results <dir with plan.json, matrix-state.json, runs/> [more dirs]
+
+Columns
+    done        tasks that reached an answer / tasks offered; `fail` counts timeouts, failures and rejections
+    correct     tasks graded correct
+    steps       model requests made. Equal steps = equal work: an arm must not get faster by doing less.
+    makespan    first arrival to last task finished (s); tasks/min = completed tasks per minute of makespan
+    short/long  task latency, arrival to finish (s), p50 / p95; short = gsm8k + hotpotqa, long = longqa
+    KV peak     most tokens held in the server's slots at any sample; GPU = peak GPU memory (MiB)
+    lost/won    tasks correct only in the baseline arm / only in this arm (same tasks, same arrival times)
+    policy ms   mean time the request policy took to pick the next request (and to clear a finished slot)
 """
 
 import argparse
@@ -12,70 +22,85 @@ from pathlib import Path
 
 from scripts.phase2_metrics import analyze_run
 from scripts.phase2_plan import read_json
-from scripts.phase2_selection import RATES, check_candidates
 
 BASELINE = "fifo-k1"
 
 
-def cells(results: Path) -> dict:
-    """profile -> {"profile": ..., "rates": {rate: [one row per repeat]}}, the shape check_candidates expects."""
+def rows(results: Path) -> list:
+    """One row per completed job of one results directory."""
     design = read_json(results / "plan.json")["design"]
     state = read_json(results / "matrix-state.json")
-    table = {}
-    for job in sorted(design["jobs"], key=lambda job: job["replicate"]):
+    table = []
+    for job in design["jobs"]:
         position = state["jobs"][job["job_id"]]
         if position["state"] != "completed":
-            raise SystemExit(f"not completed: {job['job_id']}")
-        summary = analyze_run(results / position["attempt"])
-        short, long = summary["tasks"]["short"], summary["tasks"]["long"]
-        row = {"replicate": job["replicate"], "audit_valid": summary["audit"]["valid"],
-               "audit_errors": summary["audit"]["errors"],
-               "correct": summary["tasks"]["all"]["counts"]["correct"],
-               "timeout": summary["tasks"]["all"]["counts"]["timeout"],
-               "makespan_s": summary["throughput"]["makespan_s"],
-               "correct_per_s": summary["throughput"]["correct_per_s"],
-               "long_timeout_rate": long["rates"]["timeout"],
-               "short_success_p95": short["latency"]["success"]["end_to_end_s"]["p95"],
-               "long_success_p95": long["latency"]["success"]["end_to_end_s"]["p95"]}
-        cell = table.setdefault(job["profile"], {"profile": {key: job[key] for key in ("profile", "group", "k", "parameters")},
-                                                 "rates": {rate: [] for rate in RATES}})
-        cell["rates"][job["arrival_rate"]].append(row)
+            print(f"skipped ({position['state']}): {results.name} {job['job_id']}")
+            continue
+        attempt = results / position["attempt"]
+        summary = analyze_run(attempt)
+        counts = summary["tasks"]["all"]["counts"]
+        erase = [json.loads(line).get("policy_erase_ms") for line in (attempt / "scheduler.jsonl").open()]
+        erase = [value for value in erase if value is not None]
+        table.append({
+            "results": results.name, "scenario": job["scenario"], "trace": job["trace"], "seed": design["seed"],
+            "profile": job["profile"], "audit_valid": summary["audit"]["valid"], "audit_errors": summary["audit"]["errors"],
+            "offered": counts["offered"], "answered": counts["answered"], "correct": counts["correct"],
+            "not_completed": counts["timeout"] + counts["failed"] + counts["rejected"] + counts["cancelled"],
+            "steps": len(summary["request_rows"]),
+            "makespan_s": summary["throughput"]["makespan_s"],
+            "completed_per_min": 60 * summary["throughput"]["completed_per_s"],
+            "correct_per_min": 60 * summary["throughput"]["correct_per_s"],
+            **{f"{group}_{q}": summary["tasks"][group]["latency"]["all"]["end_to_end_s"][q]
+               for group in ("short", "long") for q in ("p50", "p95") if summary["tasks"][group]["counts"]["offered"]},
+            "kv_tokens_peak": summary["resources"]["slot_tokens_peak"],
+            "gpu_peak_mib": summary["resources"]["gpu_peak_mib"],
+            "policy_decision_ms": summary["policy"]["request_decision_ms"]["mean"],
+            "policy_decision_ms_max": summary["policy"]["request_decision_ms"]["max"],
+            "policy_erase_ms": statistics.fmean(erase) if erase else None,
+            "correct_tasks": sorted(row["task_id"] for row in summary["task_rows"] if row["correct"]),
+        })
     return table
 
 
-def mean(rows, key):
-    return statistics.fmean(row[key] for row in rows)
+def number(value, spec):
+    return "-" if value is None else format(value, spec)
+
+
+def print_tables(table):
+    groups = {}
+    for row in table:
+        groups.setdefault((row["results"], row["trace"], row["seed"]), []).append(row)
+    for (results, trace, seed), group in groups.items():
+        base = next((row for row in group if row["profile"] == BASELINE), None)
+        print(f"\n{results} / {trace} (seed {seed}, {group[0]['offered']} tasks)")
+        print(f"  {'arm':<26}{'done':>8}{'fail':>5}{'correct':>8}{'steps':>6}{'makespan':>9}{'tasks/min':>10}"
+              f"{'short p50/p95':>15}{'long p50/p95':>15}{'KV peak':>8}{'GPU':>7}{'lost/won':>9}{'policy ms':>12}")
+        for row in sorted(group, key=lambda row: (row["profile"] != BASELINE, row["makespan_s"])):
+            flips = "-"
+            if base and row is not base:
+                mine, theirs = set(row["correct_tasks"]), set(base["correct_tasks"])
+                flips = f"{len(theirs - mine)}/{len(mine - theirs)}"
+            latency = [f"{number(row.get(f'{g}_p50'), '.0f')}/{number(row.get(f'{g}_p95'), '.0f')}" for g in ("short", "long")]
+            policy = "-" if row["policy_decision_ms"] is None else (
+                f"{row['policy_decision_ms']:.2f}+{number(row['policy_erase_ms'], '.1f')}")
+            speed = f" ({(row['makespan_s'] / base['makespan_s'] - 1) * 100:+.0f}%)" if base and row is not base else ""
+            print(f"  {row['profile']:<26}{row['answered']:>4}/{row['offered']:<3}{row['not_completed']:>5}{row['correct']:>8}"
+                  f"{row['steps']:>6}{row['makespan_s']:>9.1f}{row['completed_per_min']:>10.2f}{latency[0]:>15}{latency[1]:>15}"
+                  f"{row['kv_tokens_peak']:>8}{row['gpu_peak_mib']:>7.0f}{flips:>9}{policy:>12}{speed}")
+    invalid = [(row["results"], row["trace"], row["profile"], row["audit_errors"][:2]) for row in table if not row["audit_valid"]]
+    print(f"\naudit: {'all runs valid' if not invalid else invalid}")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--results", type=Path, required=True)
-    parser.add_argument("--json", action="store_true", help="print the full table as JSON instead of text")
+    parser.add_argument("--results", type=Path, required=True, nargs="+")
+    parser.add_argument("--json", action="store_true", help="print the rows as JSON instead of text")
     args = parser.parse_args(argv)
-    table = cells(args.results)
-    baseline = table[BASELINE]
-    gate = check_candidates({name: cell for name, cell in table.items() if name != BASELINE}, baseline)
-    ranking = {name: statistics.fmean(mean(cell["rates"][rate], "correct_per_s") for rate in RATES)
-               for name, cell in table.items()}
+    table = [row for results in args.results for row in rows(results)]
     if args.json:
-        print(json.dumps({"cells": table, "gate": gate["checks"], "ranking_correct_per_s": ranking}, indent=2))
-        return 0
-    for rate in RATES:
-        print(f"\n{rate}: mean over {len(baseline['rates'][rate])} repeats")
-        print(f"  {'profile':<22} {'correct per run':<16} {'makespan s':>10} {'short p95 s':>11} {'long p95 s':>10} "
-              f"{'timeouts':>8}  gate")
-        for name, cell in table.items():
-            rows = cell["rates"][rate]
-            passed = "(baseline)" if name == BASELINE else ("pass" if gate["checks"][name][rate]["passed"] else "FAIL")
-            print(f"  {name:<22} {str([row['correct'] for row in rows]):<16} {mean(rows, 'makespan_s'):>10.1f} "
-                  f"{mean(rows, 'short_success_p95'):>11.1f} {mean(rows, 'long_success_p95'):>10.1f} "
-                  f"{mean(rows, 'timeout'):>8.1f}  {passed}")
-    print("\ncorrect tasks per minute, mean of light and queued (the team's ranking metric)")
-    for name, value in sorted(ranking.items(), key=lambda item: -item[1]):
-        print(f"  {name:<22} {value * 60:6.3f}  ({(value / ranking[BASELINE] - 1) * 100:+.1f}% vs {BASELINE})")
-    invalid = [(name, rate, row["replicate"], row["audit_errors"][:3]) for name, cell in table.items()
-               for rate in RATES for row in cell["rates"][rate] if not row["audit_valid"]]
-    print(f"\naudit: {'all runs valid' if not invalid else invalid}")
+        print(json.dumps(table, indent=2))
+    else:
+        print_tables(table)
     return 0
 
 

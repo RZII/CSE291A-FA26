@@ -395,11 +395,13 @@ def release_slot(record):
     index = waiting_queue.request_done(record)
     if index is None or not arguments.erase_finished:
         return
+    started = time.monotonic()
     try:
         request = urllib.request.Request(f"{model_origin}/slots/{index}?action=erase", data=b"", method="POST")
         with urllib.request.urlopen(request, timeout=min(5.0, network_timeout_seconds)) as response:
             response.read()
         waiting_queue.slot_cleared(index)
+        record["policy_erase_ms"] = (time.monotonic() - started) * 1000
     except (OSError, ValueError) as error:
         print("清空 slot 失败（不影响正确性，只是之后多一次拷贝）：", index, error, flush=True)
 

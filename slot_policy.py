@@ -129,6 +129,7 @@ class SlotAwareQueue(queue.Queue):
         self.queue.append(item)
 
     def _get(self):
+        started = time.perf_counter()
         pending = [r for r in self.queue if r is not None]
         choice = self.table.choose(pending) if pending else None
         if choice is None:                          # only stop signals left, or K > slots
@@ -138,6 +139,7 @@ class SlotAwareQueue(queue.Queue):
         record, index = choice
         self.queue.remove(record)
         record["body"]["id_slot"] = index
+        record["policy_decision_ms"] = (time.perf_counter() - started) * 1000   # cost of the policy itself
         if record["policy_recompute"]:
             record["body"]["cache_prompt"] = False
         return record

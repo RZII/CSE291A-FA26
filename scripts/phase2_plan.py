@@ -23,6 +23,8 @@ GROUPS = {
     "slot-aware": ("slot-aware", False, False),
 }
 # 每个 slot 独立一块 KV（不共享池）。3 x 21760 = 65280 token，不超过共享池的 65536。
+SLOT_ARMS = ["fifo-k1", "fifo-k1-split3", "slot-aware-k1-split3"]
+SLOT_ARM = re.compile(r"(fifo|slot-aware)-k([1-8])(-split3)?(?:-a([1-9][0-9]?))?")
 SPLIT_SLOTS = {"np": 3, "ctx": 65280, "kv_unified": False, "retain_idle_slots": True}
 RESOURCES = {
     "ctx": 65536, "np": 8, "cache_ram": 8192, "ngl": 99, "kv_offload": True, "fit": "off", "lv": 4,
@@ -132,9 +134,18 @@ def profiles_for(stage: str, spec: dict, root: Path) -> list[dict]:
     if spec.get("slot_pilot"):
         if stage != "pilot" or spec.get("part_b_pilot") or spec.get("profile_pilot"):
             raise Blocked("slot_pilot is a separate development pilot, not a tuning or final matrix")
-        # 同一批题、同一条到达轨迹：基线 / 只换服务器 / 换服务器 + slot 调度。
-        return [profile("fifo-k1", "fifo", 1), profile("fifo-k1-split3", "fifo", 1, **SPLIT_SLOTS),
-                profile("slot-aware-k1-split3", "slot-aware", 1, **SPLIT_SLOTS)]
+        # 同一批题、同一条到达轨迹。默认三组：基线 / 只换服务器 / 换服务器 + slot 调度。
+        # 组名即配置：<fifo|slot-aware>-k<并发请求数>[-split3 每个 slot 独立 KV][-a<同时进行的任务数上限>]
+        profiles = []
+        for name in spec.get("slot_pilot_arms", SLOT_ARMS):
+            match = SLOT_ARM.fullmatch(name) if type(name) is str else None
+            if not match or match[1] == "slot-aware" and not match[3]:
+                raise ValueError(f"unknown slot pilot arm {name!r}")
+            parameters = dict(SPLIT_SLOTS) if match[3] else {}
+            if match[4]:
+                parameters["agents"] = int(match[4])
+            profiles.append(profile(name, match[1], int(match[2]), **parameters))
+        return profiles
     if spec.get("profile_pilot"):
         if stage != "pilot" or spec.get("part_b_pilot"):
             raise Blocked("profile_pilot is a separate development pilot, not a tuning or final matrix")

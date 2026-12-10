@@ -245,6 +245,8 @@ def verify_runtime_and_scoring(run_dir, effective, trace, tasks, errors):
                 or recorded.get("seed") != trace.get("seed")):
             errors.append("config.json: actual runner settings or trace differ from effective configuration")
         resource = mapping(comparison.get("resource"))
+        if "agents" in mapping(effective.get("parameters")):
+            resource = resource | {"agents": effective["parameters"]["agents"]}
         for config_key, resource_key in (("max_active_tasks", "agents"), ("task_queue_capacity", "task_queue_capacity")):
             if resource_key in resource and recorded.get(config_key) != resource[resource_key]:
                 errors.append(f"config.json: actual {config_key} differs from configured limit")

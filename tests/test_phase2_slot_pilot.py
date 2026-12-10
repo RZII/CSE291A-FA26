@@ -11,7 +11,7 @@ from scripts.phase2_experiment import policy_args
 from scripts.phase2_plan import Blocked, SPLIT_SLOTS, make_design, read_json
 from scripts.phase2_runtime import ROOT, verify_runtime_log
 from scripts.phase2_selection import check_candidates
-from scripts.phase2_slot_pilot import REFERENCE, slot_spec
+from scripts.phase2_slot_pilot import REFERENCE, parse_scenario, slot_spec
 from tests.test_phase2_experiment import local_port, wait_for
 
 
@@ -43,6 +43,31 @@ def test_slot_pilot_is_a_pilot_only(tmp_path):
     path.write_text(checked_toml(slot_spec(pins)))
     with pytest.raises(Blocked):
         make_design(path, "development")
+
+
+def test_arms_and_workloads_can_be_named_in_the_spec(tmp_path):
+    pins = read_json(REFERENCE)["design"]["pins"] | {"project_commit": "f" * 40}
+    scenarios = dict([parse_scenario("mixed-queued=mixed,queued,3.0,50,50,40"),
+                      parse_scenario("short-queued=short,queued,1.0,50,50,0")])
+    arms = ["fifo-k1", "fifo-k2", "fifo-k1-a3", "slot-aware-k2-split3", "slot-aware-k1-split3-a6"]
+    path = tmp_path / "study.toml"
+    path.write_text(checked_toml(slot_spec(pins, repeats=1, arms=arms, scenarios=scenarios, seed=292)))
+    design = make_design(path, "pilot")
+    assert design["seed"] == 292 and len(design["jobs"]) == 2 * len(arms)
+    assert [len(design["traces"][name]["tasks"]) for name in ("mixed-queued-r0", "short-queued-r0")] == [140, 100]
+    parameters = {job["profile"]: (job["group"], job["k"], job["parameters"]) for job in design["jobs"]}
+    assert parameters == {"fifo-k1": ("fifo", 1, {}), "fifo-k2": ("fifo", 2, {}), "fifo-k1-a3": ("fifo", 1, {"agents": 3}),
+                          "slot-aware-k2-split3": ("slot-aware", 2, SPLIT_SLOTS),
+                          "slot-aware-k1-split3-a6": ("slot-aware", 1, SPLIT_SLOTS | {"agents": 6})}
+    # A different seed gives the same 140 development tasks in a different arrival order.
+    path.write_text(checked_toml(slot_spec(pins, repeats=1, arms=arms, scenarios=scenarios, seed=293)))
+    other = make_design(path, "pilot")
+    first, second = ([row["task_id"] for row in d["traces"]["mixed-queued-r0"]["tasks"]] for d in (design, other))
+    assert sorted(first) == sorted(second) and first != second
+    for bad in (["slot-aware-k1"], ["fifo-k4-split3"], ["lifo-k1"]):      # no shared-pool slot policy; K above 3 slots
+        path.write_text(checked_toml(slot_spec(pins, arms=bad)))
+        with pytest.raises(ValueError):
+            make_design(path, "pilot")
 
 
 def test_slot_aware_group_passes_slot_count_and_erase_to_the_scheduler():
@@ -113,6 +138,50 @@ def test_slot_aware_scheduler_keeps_a_task_on_its_slot(tmp_path):
         assert [row["policy"] for row in rows] == ["slot-aware"] * 3
         assert rows[0]["policy_slot"] != rows[1]["policy_slot"]
         assert rows[2]["policy_slot"] == rows[0]["policy_slot"] and rows[2]["policy_slot_resident"] is True
+        assert all(0 <= row["policy_decision_ms"] < 50 for row in rows)      # the policy's own cost is logged
+    finally:
+        for process in (scheduler, runtime):
+            if process is not None:
+                process.terminate()
+                process.wait(timeout=5)
+
+
+def test_slot_aware_with_three_concurrent_requests_never_shares_a_slot(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    runtime_port, scheduler_port = local_port(), local_port()
+    backend, origin = f"http://127.0.0.1:{runtime_port}", f"http://127.0.0.1:{scheduler_port}"
+    log = tmp_path / "scheduler.jsonl"
+    runtime = subprocess.Popen([sys.executable, str(ROOT / "tests/fixtures/phase2_backend.py"),
+                                "--port", str(runtime_port), "--service-s", "0.05", "-np", "3"], cwd=ROOT,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    scheduler = None
+
+    def task(name):                                   # one agent: two model requests, one after the other
+        for step in (1, 2):
+            body = {"model": "fixture", "messages": [{"role": "user", "content": "question"}],
+                    "max_tokens": 20, "stream": True}
+            request = urllib.request.Request(origin + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                            headers={"Content-Type": "application/json", "X-Run-ID": "fixture",
+                                                     "X-Task-ID": name, "X-Task-Type": "longqa", "X-Agent-ID": name,
+                                                     "X-Request-ID": f"{name}-{step}", "X-Step-ID": str(step)})
+            with urllib.request.urlopen(request, timeout=10) as response:
+                assert b"data: [DONE]" in response.read()
+
+    try:
+        wait_for(backend + "/health", runtime)
+        scheduler = subprocess.Popen([sys.executable, str(ROOT / "scheduler.py"), "--phase2-status", "--k", "3",
+                                      "--policy", "slot-aware", "--slots", "3", "--port", str(scheduler_port),
+                                      "--model-url", backend + "/v1/chat/completions", "--log", str(log)],
+                                     cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait_for(origin + "/phase2/status", scheduler)
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(task, [f"task-{n}" for n in range(8)]))
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        assert len(rows) == 16 and all(row["http_status"] == 200 for row in rows)
+        spans = [(row["model_started_unix_s"], row["model_started_unix_s"] + row["model_request_ms"] / 1000,
+                  row["policy_slot"]) for row in rows]
+        overlapping = [(a, b) for a in spans for b in spans if a is not b and a[2] == b[2] and a[0] < b[1] and b[0] < a[1]]
+        assert not overlapping and {slot for _, _, slot in spans} == {0, 1, 2}
     finally:
         for process in (scheduler, runtime):
             if process is not None:
