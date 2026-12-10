@@ -30,11 +30,13 @@ def rows(results: Path) -> list:
     """One row per completed job of one results directory."""
     design = read_json(results / "plan.json")["design"]
     state = read_json(results / "matrix-state.json")
+    # 多个目录一起传时用上一级目录名区分（<study>/results），否则同名 trace 会被并进一张表。
+    label = results.resolve().parent.name if results.name == "results" else results.name
     table = []
     for job in design["jobs"]:
         position = state["jobs"][job["job_id"]]
         if position["state"] != "completed":
-            print(f"skipped ({position['state']}): {results.name} {job['job_id']}")
+            print(f"skipped ({position['state']}): {label} {job['job_id']}")
             continue
         attempt = results / position["attempt"]
         summary = analyze_run(attempt)
@@ -42,7 +44,7 @@ def rows(results: Path) -> list:
         erase = [json.loads(line).get("policy_erase_ms") for line in (attempt / "scheduler.jsonl").open()]
         erase = [value for value in erase if value is not None]
         table.append({
-            "results": results.name, "scenario": job["scenario"], "trace": job["trace"], "seed": design["seed"],
+            "results": label, "scenario": job["scenario"], "trace": job["trace"], "seed": design["seed"],
             "profile": job["profile"], "audit_valid": summary["audit"]["valid"], "audit_errors": summary["audit"]["errors"],
             "offered": counts["offered"], "answered": counts["answered"], "correct": counts["correct"],
             "not_completed": counts["timeout"] + counts["failed"] + counts["rejected"] + counts["cancelled"],
